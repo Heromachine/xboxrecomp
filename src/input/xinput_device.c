@@ -38,6 +38,7 @@ static DWORD g_packet[XBOX_MAX_CONTROLLERS];
 
 static int g_setup_done;
 static int g_keyboard_pad = 1;          /* XBOXRECOMP_KEYBOARD_PAD=0 turns it off */
+static int g_no_pad;                    /* XBOXRECOMP_NO_PAD=1: ignore host controllers */
 static int g_input_trace;
 static XboxPadScript g_script;          /* XBOXRECOMP_PAD_SCRIPT */
 static LARGE_INTEGER g_t0, g_freq;
@@ -55,6 +56,13 @@ static void input_setup(void)
     e = getenv("XBOXRECOMP_KEYBOARD_PAD");
     if (e && e[0] == '0')
         g_keyboard_pad = 0;
+
+    /* An unattended run must not take presses from a controller someone is
+     * using for something else. A pad script or the keyboard still works. */
+    e = getenv("XBOXRECOMP_NO_PAD");
+    g_no_pad = e && e[0] == '1';
+    if (g_no_pad)
+        fprintf(stderr, "[INPUT] host controllers ignored (XBOXRECOMP_NO_PAD)\n");
 
     e = getenv("XBOXRECOMP_INPUT_TRACE");
     g_input_trace = e && e[0] == '1';
@@ -90,7 +98,8 @@ static int port0_virtual(void)
 static DWORD read_xinput(DWORD port, XBOX_GAMEPAD *pad)
 {
     XINPUT_STATE xi_state;
-    DWORD result = XInputGetState(port, &xi_state);
+    DWORD result = g_no_pad ? ERROR_DEVICE_NOT_CONNECTED
+                            : XInputGetState(port, &xi_state);
 
     if (result != ERROR_SUCCESS)
         return result;
@@ -180,7 +189,7 @@ DWORD xbox_InputConnectedMask(void)
     for (DWORD port = 0; port < XBOX_MAX_CONTROLLERS; port++) {
         if (g_controller_connected[port] || now >= g_next_probe_ms[port]) {
             XINPUT_STATE state;
-            g_controller_connected[port] =
+            g_controller_connected[port] = !g_no_pad &&
                 (XInputGetState(port, &state) == ERROR_SUCCESS);
             if (!g_controller_connected[port])
                 g_next_probe_ms[port] = now + PROBE_INTERVAL_MS;
