@@ -40,6 +40,9 @@ int main(void) {
         } else if (op == 'u') {
             outn = (size_t)w * h * fmt;       /* fmt carries bytes per texel */
             nv2a_texconv_unswizzle_2d(src, w, h, fmt, out);
+        } else if (op == 'm') {
+            outn = (size_t)(w > 1 ? w / 2 : 1) * (h > 1 ? h / 2 : 1) * 4;
+            nv2a_texconv_box_mip(src, w, h, out);
         } else if (op == 'i') {
             unsigned entries; unsigned char *pal;
             if (scanf(" %u", &entries) != 1) return 2;
@@ -196,6 +199,26 @@ class TexconvTest(unittest.TestCase):
         size, _ = self.s3tc(DXT5, b"\0" * 16, 1, 1)
         self.assertEqual(size, 16)
         self.assertEqual(self.run_cases(["s 18 4 4 0 "])[0], "0 ERR")
+
+    def box_mip(self, data, w, h):
+        return bytes.fromhex(self.run_cases([f"m 0 {w} {h} {len(data)} {data.hex()}"])[0])
+
+    def test_box_mip_averages_opaque_texels(self):
+        data = bytes([0, 0, 0, 255, 100, 40, 8, 255, 200, 80, 16, 255, 100, 40, 8, 255])
+        self.assertEqual(self.box_mip(data, 2, 2), bytes([100, 40, 8, 255]))
+
+    def test_box_mip_ignores_colour_of_transparent_texels(self):
+        white, clear = bytes([255, 255, 255, 255]), bytes([0, 0, 0, 0])
+        self.assertEqual(self.box_mip(white + clear + clear + white, 2, 2),
+                         bytes([255, 255, 255, 128]))
+        self.assertEqual(self.box_mip(clear * 4, 2, 2), bytes(4))
+
+    def test_box_mip_narrow_levels_and_size(self):
+        a, b = bytes([10, 20, 30, 255]), bytes([30, 40, 50, 255])
+        self.assertEqual(self.box_mip(a + b, 2, 1), bytes([20, 30, 40, 255]))
+        self.assertEqual(self.box_mip(a + b, 1, 2), bytes([20, 30, 40, 255]))
+        self.assertEqual(self.box_mip(a, 1, 1), a)
+        self.assertEqual(len(self.box_mip(a * 8, 4, 2)), 2 * 1 * 4)
 
     def test_unswizzle_worked_example(self):
         # 4x2: x takes bits 0 and 2, y bit 1, so row 0 reads Z positions

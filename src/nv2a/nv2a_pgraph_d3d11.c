@@ -1193,17 +1193,20 @@ typedef struct {
     ID3D11ShaderResourceView *srv;
     float    width, height;       /* real texel dimensions, for UV normalization */
     float    res_scale;           /* D3D11 texels per guest texel; 0 means 1 */
+    unsigned mip_levels;          /* levels uploaded; 0 for a surface view */
+    int      mips_generated;      /* the chain is ours, not the title's */
 } TexCacheEntry;
 
 static TexCacheEntry g_tex_cache[TEX_CACHE_SIZE];
 static uint32_t g_tex_use_clock;
 
 /* One sampler per distinct address/filter/border combination the title uses. */
-#define SAMPLER_CACHE_SIZE 32
+#define SAMPLER_CACHE_SIZE 64
 typedef struct {
     int      in_use;
     uint32_t key;
     uint32_t border_color;
+    uint32_t min_lod;
     ID3D11SamplerState *state;
 } SamplerCacheEntry;
 static SamplerCacheEntry g_sampler_cache[SAMPLER_CACHE_SIZE];
@@ -1306,12 +1309,55 @@ static D3D11_TEXTURE_ADDRESS_MODE tex_address_mode(unsigned nv)
     }
 }
 
+/* Texture quality switches. Reading the title's own mip levels is what the
+ * hardware does and is on unless XBOXRECOMP_TEX_MIPS=0. The other two go beyond
+ * the original and are off by default:
+ *   XBOXRECOMP_TEX_AUTOMIPS=1  build a chain for textures that have one level
+ *   XBOXRECOMP_TEX_ANISO=<2..16>  anisotropic filtering where a chain exists */
+static int tex_opt_mips(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("XBOXRECOMP_TEX_MIPS");
+        v = !(e && e[0] == '0');
+    }
+    return v;
+}
+
+static int tex_opt_automips(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("XBOXRECOMP_TEX_AUTOMIPS");
+        v = e && e[0] == '1';
+        if (v)
+            fprintf(stderr, "[PGRAPH-D3D11] TEX: generating mip chains for "
+                    "single-level textures\n");
+    }
+    return v;
+}
+
+static unsigned tex_opt_aniso(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("XBOXRECOMP_TEX_ANISO");
+        v = e && *e ? atoi(e) : 1;
+        if (v < 1) v = 1;
+        if (v > 16) v = 16;
+        if (v > 1)
+            fprintf(stderr, "[PGRAPH-D3D11] TEX: anisotropic filtering %dx\n", v);
+    }
+    return (unsigned)v;
+}
+
 /* The sampler for `stage`'s address and filter registers (xemu stores both
  * methods straight into NV_PGRAPH_TEXADDRESS0/TEXFILTER0, so their fields
- * apply). Only level 0 is uploaded, so the mip half of a MIN filter doesn't
- * matter: MIN codes 1/3/5 take the nearest texel and 2/4/6/7 filter, and MAG 1
- * is nearest (xemu pgraph/gl/constants.h). */
-static ID3D11SamplerState *get_stage_sampler(int stage)
+ * apply). MIN codes 1/3/5 take the nearest texel and 2/4/6/7 filter, and MAG 1
+ * is nearest (xemu pgraph/gl/constants.h). Of the mip half, 1/2/7 stay on level
+ * 0, 3/4 take the nearest level and 5/6 blend two. A chain we generated is
+ * blended whatever the title asked for, since the title expected one level. */
+static ID3D11SamplerState *get_stage_sampler(int stage, const TexCacheEntry *te)
 {
     uint32_t address = g_pg.tex[stage].address;
     uint32_t filter = g_pg.tex[stage].filter;
@@ -1320,9 +1366,21 @@ static ID3D11SamplerState *get_stage_sampler(int stage)
     unsigned magf = (filter & NV097_SET_TEXTURE_FILTER_MAG) >> 24;
     int min_point = (minf == 1 || minf == 3 || minf == 5);
     int mag_point = (magf == 1);
+    int has_mips = te && te->mip_levels > 1;
+    int generated = has_mips && te->mips_generated;
+    int mip_linear = !has_mips ? (!min_point && !mag_point)
+                   : generated || minf == 5 || minf == 6;
+    int lod0 = has_mips && !generated && (minf == 1 || minf == 2 || minf == 7);
+    int aniso = has_mips && !lod0 && !min_point && !mag_point && tex_opt_aniso() > 1;
+    uint32_t bias = has_mips && !generated
+                  ? filter & NV097_SET_TEXTURE_FILTER_MIPMAP_LOD_BIAS : 0;
+    uint32_t min_lod = has_mips && !generated
+                     ? (g_pg.tex[stage].control0 & NV097_SET_TEXTURE_CONTROL0_MIN_LOD_CLAMP) >> 18
+                     : 0;
     int border = (addru == 4 || addrv == 4);
     uint32_t key = addru | (addrv << 3) | ((uint32_t)min_point << 6)
-                 | ((uint32_t)mag_point << 7);
+                 | ((uint32_t)mag_point << 7) | ((uint32_t)mip_linear << 8)
+                 | ((uint32_t)lod0 << 9) | ((uint32_t)aniso << 10) | (bias << 11);
     uint32_t border_color = border ? g_pg.tex[stage].border_color : 0;
     SamplerCacheEntry *slot = NULL;
     D3D11_SAMPLER_DESC sd;
@@ -1331,24 +1389,37 @@ static ID3D11SamplerState *get_stage_sampler(int stage)
 
     for (i = 0; i < SAMPLER_CACHE_SIZE; i++) {
         SamplerCacheEntry *e = &g_sampler_cache[i];
-        if (e->in_use && e->key == key && e->border_color == border_color)
+        if (e->in_use && e->key == key && e->border_color == border_color &&
+            e->min_lod == min_lod)
             return e->state;
         if (!e->in_use && !slot)
             slot = e;
     }
     if (!slot)
-        slot = &g_sampler_cache[0];   /* past 32 combinations, recycle one */
+        slot = &g_sampler_cache[0];   /* past 64 combinations, recycle one */
     if (slot->state)
         ID3D11SamplerState_Release(slot->state);
     memset(slot, 0, sizeof(*slot));
 
     memset(&sd, 0, sizeof(sd));
-    if (min_point)
-        sd.Filter = mag_point ? D3D11_FILTER_MIN_MAG_MIP_POINT
-                              : D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
-    else
-        sd.Filter = mag_point ? D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT
-                              : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (aniso) {
+        sd.Filter = D3D11_FILTER_ANISOTROPIC;
+        sd.MaxAnisotropy = tex_opt_aniso();
+    } else if (min_point) {
+        if (mag_point)
+            sd.Filter = mip_linear ? D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR
+                                   : D3D11_FILTER_MIN_MAG_MIP_POINT;
+        else
+            sd.Filter = mip_linear ? D3D11_FILTER_MIN_POINT_MAG_MIP_LINEAR
+                                   : D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
+    } else {
+        if (mag_point)
+            sd.Filter = mip_linear ? D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR
+                                   : D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT;
+        else
+            sd.Filter = mip_linear ? D3D11_FILTER_MIN_MAG_MIP_LINEAR
+                                   : D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    }
     sd.AddressU = tex_address_mode(addru);
     sd.AddressV = tex_address_mode(addrv);
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1358,7 +1429,10 @@ static ID3D11SamplerState *get_stage_sampler(int stage)
     sd.BorderColor[2] = (border_color & 0xFF) / 255.0f;
     sd.BorderColor[3] = ((border_color >> 24) & 0xFF) / 255.0f;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    sd.MinLOD = (float)min_lod;
+    sd.MaxLOD = lod0 ? 0.0f : D3D11_FLOAT32_MAX;
+    /* xemu pgraph_convert_lod_bias_to_float: 13-bit signed, 8 fraction bits. */
+    sd.MipLODBias = (float)((int32_t)(bias << 19) >> 19) / 256.0f;
 
     hr = ID3D11Device_CreateSamplerState(d3d8_GetD3D11Device(), &sd, &slot->state);
     if (FAILED(hr)) {
@@ -1369,6 +1443,7 @@ static ID3D11SamplerState *get_stage_sampler(int stage)
     slot->in_use = 1;
     slot->key = key;
     slot->border_color = border_color;
+    slot->min_lod = min_lod;
     return slot->state;
 }
 
@@ -1379,11 +1454,12 @@ static uint32_t tex_cache_key(int stage)
      * that a title swapping textures across these fields gets a fresh
      * upload instead of stale cached bytes. */
     uint32_t h = 0x811c9dc5u;
-    uint32_t vals[5] = { g_pg.tex[stage].offset, g_pg.tex[stage].format,
+    uint32_t vals[6] = { g_pg.tex[stage].offset, g_pg.tex[stage].format,
                           g_pg.tex[stage].control1, g_pg.tex[stage].image_rect,
-                          g_pg.tex[stage].palette };
+                          g_pg.tex[stage].palette,
+                          g_pg.tex[stage].control0 & NV097_SET_TEXTURE_CONTROL0_MAX_LOD_CLAMP };
     int i;
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 6; i++) {
         h ^= vals[i];
         h *= 0x01000193u;
     }
@@ -1444,6 +1520,8 @@ static void tex_yuv422_to_bgra(const uint8_t *line, unsigned ix, int chroma_firs
     out[3] = 255;
 }
 
+#define TEX_MAX_LEVELS 12          /* 2048 texels on the longer side and down */
+
 /* How a stage's texture is laid out in guest memory, worked out on each bind
  * from the format, image-rect, pitch and palette registers. */
 enum { TEXK_A8R8G8B8_LINEAR, TEXK_YUV, TEXK_S3TC, TEXK_I8, TEXK_SZ_A8R8G8B8, TEXK_SZ_A8 };
@@ -1452,10 +1530,11 @@ typedef struct {
     int kind;
     unsigned color;
     int chroma_first;              /* YUV: UYVY (0x25) rather than YUY2 (0x24) */
-    unsigned width, height;
+    unsigned width, height;        /* level 0 */
+    unsigned levels;               /* mip levels in `src`, largest first */
     unsigned pitch;                /* linear formats only */
     const uint8_t *src;
-    size_t src_len;
+    size_t src_len;                /* every level */
     const uint8_t *palette;        /* TEXK_I8: A8R8G8B8 entries */
     unsigned palette_entries;
 } TexSource;
@@ -1526,15 +1605,32 @@ static const uint8_t *tex_guest_span(uint32_t offset, size_t len)
     return ram + off;
 }
 
+/* Bytes of one level of a swizzled or S3TC texture. */
+static size_t tex_level_bytes(const TexSource *ts, unsigned w, unsigned h)
+{
+    switch (ts->kind) {
+    case TEXK_S3TC:        return nv2a_texconv_s3tc_level_size(ts->color, w, h);
+    case TEXK_SZ_A8R8G8B8: return (size_t)w * h * 4;
+    default:               return (size_t)w * h;    /* I8, A8 */
+    }
+}
+
+static unsigned tex_next_size(unsigned n)
+{
+    return n > 1 ? n / 2 : 1;
+}
+
 /* Fill `ts` for `stage`. Returns 0, or -1 if the texture can't be decoded (the
  * caller then shades diffuse-only). Linear formats take their size from
  * IMAGE_RECT and address texels by pitch; non-linear ones are power-of-two
- * sizes from the FORMAT register, level 0 first (xemu pgraph/texture.c). */
+ * sizes from the FORMAT register, level 0 first, each following level directly
+ * after the one before (xemu pgraph/texture.c). */
 static int tex_describe(int stage, TexSource *ts)
 {
     uint32_t fmt = g_pg.tex[stage].format;
 
     memset(ts, 0, sizeof(*ts));
+    ts->levels = 1;
     ts->color = (fmt & NV097_SET_TEXTURE_FORMAT_COLOR) >> 8;
 
     switch (ts->color) {
@@ -1608,6 +1704,36 @@ static int tex_describe(int stage, TexSource *ts)
             ts->src_len = nv2a_texconv_s3tc_level_size(ts->color, ts->width,
                                                        ts->height);
         }
+        if (tex_opt_mips()) {
+            /* As xemu: the format's count, cut by the MAX_LOD clamp and by
+             * what fits before the longer side reaches 1. */
+            unsigned levels = (fmt & NV097_SET_TEXTURE_FORMAT_MIPMAP_LEVELS) >> 16;
+            unsigned max_clamp = (g_pg.tex[stage].control0 &
+                                  NV097_SET_TEXTURE_CONTROL0_MAX_LOD_CLAMP) >> 6;
+            unsigned longest = ts->width > ts->height ? ts->width : ts->height;
+            unsigned fit = 1, w = ts->width, h = ts->height, l;
+            size_t total;
+            while (longest > 1) {
+                longest >>= 1;
+                fit++;
+            }
+            if (levels > max_clamp + 1) levels = max_clamp + 1;
+            if (levels > fit) levels = fit;
+            if (levels > TEX_MAX_LEVELS) levels = TEX_MAX_LEVELS;
+            if (levels > 1) {
+                total = 0;
+                for (l = 0; l < levels; l++) {
+                    total += tex_level_bytes(ts, w, h);
+                    w = tex_next_size(w);
+                    h = tex_next_size(h);
+                }
+                /* A chain running off guest RAM falls back to level 0 below. */
+                if (tex_guest_span(g_pg.tex[stage].offset, total)) {
+                    ts->levels = levels;
+                    ts->src_len = total;
+                }
+            }
+        }
         break;
 
     default:
@@ -1629,8 +1755,10 @@ static int tex_describe(int stage, TexSource *ts)
     return 0;
 }
 
-/* Decode a non-A8R8G8B8 source to width*height BGRA texels. */
-static void tex_decode_bgra(const TexSource *ts, uint8_t *out)
+/* Decode a level of a non-A8R8G8B8 source, whose bytes start at `src`, to
+ * width*height BGRA texels. YUV has one level. */
+static void tex_decode_bgra(const TexSource *ts, const uint8_t *src,
+                            unsigned width, unsigned height, uint8_t *out)
 {
     unsigned x, y;
 
@@ -1644,17 +1772,17 @@ static void tex_decode_bgra(const TexSource *ts, uint8_t *out)
         }
         break;
     case TEXK_S3TC:
-        nv2a_texconv_decode_s3tc(ts->color, ts->src, ts->width, ts->height, out);
+        nv2a_texconv_decode_s3tc(ts->color, src, width, height, out);
         break;
     case TEXK_I8:
-        nv2a_texconv_decode_i8(ts->src, ts->width, ts->height, ts->palette,
+        nv2a_texconv_decode_i8(src, width, height, ts->palette,
                                ts->palette_entries, out);
         break;
     case TEXK_SZ_A8R8G8B8:
-        nv2a_texconv_unswizzle_2d(ts->src, ts->width, ts->height, 4, out);
+        nv2a_texconv_unswizzle_2d(src, width, height, 4, out);
         break;
     case TEXK_SZ_A8:
-        nv2a_texconv_decode_a8(ts->src, ts->width, ts->height, out);
+        nv2a_texconv_decode_a8(src, width, height, out);
         break;
     default:
         break;
@@ -1715,10 +1843,12 @@ static uint64_t tex_content_hash(const TexSource *ts)
 static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage)
 {
     D3D11_TEXTURE2D_DESC td;
-    D3D11_SUBRESOURCE_DATA sd;
+    D3D11_SUBRESOURCE_DATA sd[TEX_MAX_LEVELS];
     D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
     uint8_t *conv = NULL;
     int dynamic = ts->kind == TEXK_YUV;
+    unsigned levels = 1;
+    int generated = 0;
     HRESULT hr;
 
     if (entry->srv)   ID3D11ShaderResourceView_Release(entry->srv);
@@ -1730,24 +1860,61 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
     if (ts->kind == TEXK_A8R8G8B8_LINEAR) {
         /* A8R8G8B8 in NV2A's naming is B,G,R,A in memory, the same layout as
          * DXGI_FORMAT_B8G8R8A8_UNORM, so this is a straight copy. */
-        sd.pSysMem = ts->src;
-        sd.SysMemPitch = ts->pitch;
+        sd[0].pSysMem = ts->src;
+        sd[0].SysMemPitch = ts->pitch;
     } else {
         /* D3D11 has no packed 4:2:2 or palettised SRV format usable here, and
          * S3TC is decoded on the CPU as xemu does, so every other format is
          * unpacked to BGRA once per upload. */
-        conv = (uint8_t *)malloc((size_t)ts->width * ts->height * 4);
+        size_t total = 0;
+        const uint8_t *src = ts->src;
+        uint8_t *out;
+        unsigned w = ts->width, h = ts->height, l;
+
+        levels = ts->levels;
+        if (levels == 1 && ts->kind != TEXK_YUV && tex_opt_automips()) {
+            unsigned longest = w > h ? w : h;
+            while (longest > 1 && levels < TEX_MAX_LEVELS) {
+                longest >>= 1;
+                levels++;
+            }
+            generated = levels > 1;
+        }
+        for (l = 0; l < levels; l++) {
+            total += (size_t)w * h * 4;
+            w = tex_next_size(w);
+            h = tex_next_size(h);
+        }
+        conv = (uint8_t *)malloc(total);
         if (!conv)
             return -1;
-        tex_decode_bgra(ts, conv);
-        sd.pSysMem = conv;
-        sd.SysMemPitch = ts->width * 4;
+        out = conv;
+        w = ts->width;
+        h = ts->height;
+        for (l = 0; l < levels; l++) {
+            if (l == 0 || !generated) {
+                tex_decode_bgra(ts, src, w, h, out);
+                if (!generated)
+                    src += tex_level_bytes(ts, w, h);
+            } else {
+                nv2a_texconv_box_mip((const uint8_t *)sd[l - 1].pSysMem,
+                                     sd[l - 1].SysMemPitch / 4,
+                                     (unsigned)(sd[l - 1].SysMemSlicePitch / sd[l - 1].SysMemPitch),
+                                     out);
+            }
+            sd[l].pSysMem = out;
+            sd[l].SysMemPitch = w * 4;
+            sd[l].SysMemSlicePitch = (UINT)((size_t)w * h * 4);
+            out += (size_t)w * h * 4;
+            w = tex_next_size(w);
+            h = tex_next_size(h);
+        }
     }
 
     if (g_dbg.texppm && ts->width >= 128) {
         char name[64];
         FILE *f;
-        const uint8_t *px = (const uint8_t *)sd.pSysMem;
+        const uint8_t *px = (const uint8_t *)sd[0].pSysMem;
         snprintf(name, sizeof(name), "tex_%08X_%ux%u.ppm", g_pg.tex[stage].offset,
                  ts->width, ts->height);
         if ((f = fopen(name, "wb")) != NULL) {
@@ -1755,7 +1922,7 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
             fprintf(f, "P6\n%u %u\n255\n", ts->width, ts->height);
             for (yy = 0; yy < ts->height; yy++)
                 for (xx = 0; xx < ts->width; xx++) {
-                    const uint8_t *q = px + yy * sd.SysMemPitch + xx * 4;
+                    const uint8_t *q = px + yy * sd[0].SysMemPitch + xx * 4;
                     uint8_t rgb[3] = { q[2], q[1], q[0] };
                     if (q[3] == 0) { rgb[0] = 255; rgb[1] = 0; rgb[2] = 255; }  /* transparent = magenta */
                     fwrite(rgb, 1, 3, f);
@@ -1767,7 +1934,7 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
     memset(&td, 0, sizeof(td));
     td.Width = ts->width;
     td.Height = ts->height;
-    td.MipLevels = 1;
+    td.MipLevels = levels;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
@@ -1775,7 +1942,7 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     td.CPUAccessFlags = dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
 
-    hr = ID3D11Device_CreateTexture2D(d3d8_GetD3D11Device(), &td, &sd, &entry->tex2d);
+    hr = ID3D11Device_CreateTexture2D(d3d8_GetD3D11Device(), &td, sd, &entry->tex2d);
     free(conv);   /* CreateTexture2D copies the initial data */
     if (FAILED(hr)) {
         fprintf(stderr, "[PGRAPH-D3D11] TEX[%d]: CreateTexture2D failed: 0x%08lX "
@@ -1788,7 +1955,7 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
     memset(&srvd, 0, sizeof(srvd));
     srvd.Format = td.Format;
     srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvd.Texture2D.MipLevels = 1;
+    srvd.Texture2D.MipLevels = levels;
     hr = ID3D11Device_CreateShaderResourceView(d3d8_GetD3D11Device(),
         (ID3D11Resource *)entry->tex2d, &srvd, &entry->srv);
     if (FAILED(hr)) {
@@ -1800,6 +1967,8 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
         return -1;
     }
 
+    entry->mip_levels = levels;
+    entry->mips_generated = generated;
     entry->width = (float)ts->width;
     entry->height = (float)ts->height;
     /* Linear formats are sampled with texel-space UVs (see this section's
@@ -3184,7 +3353,7 @@ static int bind_pixel_stage(void)
             if (te->res_scale > 0.0f)
                 k.tex_scale[i] = te->res_scale;
             srv[i] = te->srv;
-            samp[i] = get_stage_sampler(i);
+            samp[i] = get_stage_sampler(i, te);
         }
     }
 
@@ -4246,7 +4415,7 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
             ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &g_tex_ps_cb);
 
             if (te) {
-                ID3D11SamplerState *samp = get_stage_sampler(0);
+                ID3D11SamplerState *samp = get_stage_sampler(0, te);
                 ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &te->srv);
                 if (samp)
                     ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &samp);

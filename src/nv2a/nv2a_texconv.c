@@ -237,3 +237,31 @@ void nv2a_texconv_decode_a8(const uint8_t *src, unsigned width,
         p[3] = a;
     }
 }
+
+void nv2a_texconv_box_mip(const uint8_t *src, unsigned width, unsigned height,
+                          uint8_t *dst)
+{
+    unsigned dw = width > 1 ? width / 2 : 1, dh = height > 1 ? height / 2 : 1;
+    unsigned sx = width > 1 ? 2 : 1, sy = height > 1 ? 2 : 1;
+    unsigned x, y;
+
+    for (y = 0; y < dh; y++) {
+        for (x = 0; x < dw; x++) {
+            uint32_t sum[3] = { 0, 0, 0 }, alpha = 0;
+            unsigned i, j, c;
+
+            for (j = 0; j < sy; j++) {
+                const uint8_t *row = src + ((size_t)(y * sy + j) * width + x * sx) * 4;
+                for (i = 0; i < sx; i++) {
+                    const uint8_t *t = row + i * 4;
+                    for (c = 0; c < 3; c++)
+                        sum[c] += (uint32_t)t[c] * t[3];
+                    alpha += t[3];
+                }
+            }
+            for (c = 0; c < 3; c++)
+                *dst++ = alpha ? (uint8_t)((sum[c] + alpha / 2) / alpha) : 0;
+            *dst++ = (uint8_t)((alpha + sx * sy / 2) / (sx * sy));
+        }
+    }
+}

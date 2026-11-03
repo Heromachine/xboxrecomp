@@ -52,4 +52,11 @@ void nv2a_texconv_decode_i8(const uint8_t *indices, unsigned width,
 void nv2a_texconv_decode_a8(const uint8_t *src, unsigned width,
                             unsigned height, uint8_t *bgra);
 
+/* The next mip level down from a width*height BGRA level, as a 2x2 box: `dst`
+ * gets max(width/2, 1) * max(height/2, 1) texels. Colour is weighted by alpha,
+ * so a fully transparent texel, whose colour is arbitrary, cannot darken or
+ * tint the edge of what it surrounds. */
+void nv2a_texconv_box_mip(const uint8_t *src, unsigned width, unsigned height,
+                          uint8_t *dst);
+
 #endif /* NV2A_TEXCONV_H */
