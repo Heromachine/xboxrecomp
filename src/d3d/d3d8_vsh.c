@@ -144,9 +144,13 @@ typedef struct {
     int                 layout_count;
     uint16_t            inputs_read;  /* Which v registers are read */
     int                 uses_rel;     /* Reads c[a0+n] -> needs g_vsh_rel_srv */
+    uint64_t            last_used;    /* g_vsh_cache_tick at the last lookup */
 } VshCacheEntry;
 
 static VshCacheEntry g_vsh_cache[NV2A_VS_CACHE_SIZE];
+static uint64_t g_vsh_cache_tick;
+static unsigned long g_vsh_compiles, g_vsh_evictions;
+static double g_vsh_compile_total_ms;
 
 /* ================================================================
  * Hash Function (FNV-1a)
@@ -1308,8 +1312,10 @@ static VshCacheEntry *cache_lookup(uint32_t hash)
         int probe = (idx + i) % NV2A_VS_CACHE_SIZE;
         if (!g_vsh_cache[probe].in_use)
             return NULL;
-        if (g_vsh_cache[probe].hash == hash)
+        if (g_vsh_cache[probe].hash == hash) {
+            g_vsh_cache[probe].last_used = ++g_vsh_cache_tick;
             return &g_vsh_cache[probe];
+        }
     }
     return NULL;
 }
@@ -1325,15 +1331,25 @@ static VshCacheEntry *cache_insert(uint32_t hash)
         if (!g_vsh_cache[probe].in_use) {
             g_vsh_cache[probe].hash   = hash;
             g_vsh_cache[probe].in_use = 1;
+            g_vsh_cache[probe].last_used = ++g_vsh_cache_tick;
             return &g_vsh_cache[probe];
         }
     }
 
-    /* Cache full: evict the first probed entry */
+    /* Cache full: evict the least recently used entry. A table with no empty
+     * slot has no probe chain to break, so any slot can take the new hash.
+     * Evicting by hash threw out shaders still in use: 256 slots against 734
+     * programs in a Breakdown session cost 3,640 repeat compiles, and the
+     * stalls in heavy scenes followed them. */
     {
-        VshCacheEntry *evict = &g_vsh_cache[idx];
+        VshCacheEntry *evict = &g_vsh_cache[0];
         int j;
 
+        for (i = 1; i < NV2A_VS_CACHE_SIZE; i++) {
+            if (g_vsh_cache[i].last_used < evict->last_used)
+                evict = &g_vsh_cache[i];
+        }
+        g_vsh_evictions++;
         if (evict->vs)
             ID3D11VertexShader_Release(evict->vs);
         if (evict->vs_blob)
@@ -1345,6 +1361,7 @@ static VshCacheEntry *cache_insert(uint32_t hash)
         memset(evict, 0, sizeof(*evict));
         evict->hash   = hash;
         evict->in_use = 1;
+        evict->last_used = ++g_vsh_cache_tick;
         return evict;
     }
 }
@@ -1361,6 +1378,11 @@ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
     ID3DBlob *code = NULL, *errors = NULL;
     HRESULT hr;
     VshCacheEntry *entry;
+    LARGE_INTEGER freq, t0, t1, t2;
+    double compile_ms, create_ms;
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
 
     /* Compile HLSL to bytecode */
     hr = D3DCompile(hlsl, (SIZE_T)hlsl_len, "nv2a_vsh",
@@ -1375,6 +1397,7 @@ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
         return NULL;
     }
     if (errors) ID3D10Blob_Release(errors);
+    QueryPerformanceCounter(&t1);
 
     /* Insert into cache */
     entry = cache_insert(hash);
@@ -1397,13 +1420,21 @@ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
         return NULL;
     }
 
+    QueryPerformanceCounter(&t2);
+    compile_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    create_ms  = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    g_vsh_compiles++;
+    g_vsh_compile_total_ms += compile_ms + create_ms;
+
     entry->vs_blob     = code;
     entry->inputs_read = inputs_read;
     entry->uses_rel    = strstr(hlsl, "cRel.Load(") != NULL;
     entry->layout_count = 0;
 
-    fprintf(stderr, "D3D8 VSH: Compiled shader (hash 0x%08X, %d insns, inputs 0x%04X)\n",
-            hash, num_insns, inputs_read);
+    fprintf(stderr, "D3D8 VSH: Compiled shader (hash 0x%08X, %d insns, inputs 0x%04X, "
+            "compile %.1f ms, create %.1f ms; %lu compiles, %lu evicted, %.0f ms in all)\n",
+            hash, num_insns, inputs_read, compile_ms, create_ms,
+            g_vsh_compiles, g_vsh_evictions, g_vsh_compile_total_ms);
 
     /* Opt-in instrument, same pattern as XBOXRECOMP_FRAMEDUMP: dump the
      * translated HLSL for every newly-compiled (cache-miss) shader when
@@ -1588,6 +1619,18 @@ HRESULT d3d8_vsh_create_shader(const DWORD *microcode, int num_insns,
 
     if (num_insns > NV2A_VS_MAX_INSTRUCTIONS)
         num_insns = NV2A_VS_MAX_INSTRUCTIONS;
+
+    /* Keep only what runs: execution and d3d8_vsh_parse() both stop at the
+     * final instruction, so anything behind it is what an earlier program
+     * left in the slots. The compile cache hashes this copy, and with that
+     * leftover included one program looked like many: on the hon_under route
+     * 91 hashes were 18 programs, each one compiled again from scratch. */
+    for (int i = 0; i < num_insns; i++) {
+        if (vsh_final(&microcode[i * 4])) {
+            num_insns = i + 1;
+            break;
+        }
+    }
 
     /* Find a free slot */
     slot = -1;
