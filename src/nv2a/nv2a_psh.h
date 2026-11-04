@@ -62,6 +62,9 @@ typedef struct {
     float depth_factor;    /* SET_POLYGON_OFFSET_SCALE_FACTOR */
     float tex_scale[4];    /* D3D11 texels per guest texel, per stage: the
                             * resolution scale for a rendered surface, else 1 */
+    float color_scale;     /* multiplies the output rgb; 1 leaves it alone */
+    float fog_intensity;   /* how far the fog mix may go, 0..1 */
+    float mods_pad[2];
 } NV2APshConstants;
 
 /* NV097 texture colour codes that address texels by pitch (xemu's

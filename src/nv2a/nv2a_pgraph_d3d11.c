@@ -78,6 +78,7 @@ extern IDirect3DDevice8 *xbox_GetD3DDevice(void);
  * fixed-function pipeline, and this translator already existed but nothing
  * upstream of it ever called in from the raw NV2A pushbuffer path. */
 #include "../d3d/d3d8_vsh.h"
+#include "../d3d/d3d8_mods.h"
 
 /* d3d8_GetD3D11Device()/_Context() (declared in d3d8_internal.h, included
  * above) -- needed directly (not through the D3D8 vtable) to create
@@ -1324,31 +1325,16 @@ static int tex_opt_mips(void)
     return v;
 }
 
+/* Both are live, from the Mods menu; the two callers below drop what was built
+ * for the old value when it changes. */
 static int tex_opt_automips(void)
 {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("XBOXRECOMP_TEX_AUTOMIPS");
-        v = e && e[0] == '1';
-        if (v)
-            fprintf(stderr, "[PGRAPH-D3D11] TEX: generating mip chains for "
-                    "single-level textures\n");
-    }
-    return v;
+    return d3d8_mods_get(D3D8_MOD_MIPMAPS);
 }
 
 static unsigned tex_opt_aniso(void)
 {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("XBOXRECOMP_TEX_ANISO");
-        v = e && *e ? atoi(e) : 1;
-        if (v < 1) v = 1;
-        if (v > 16) v = 16;
-        if (v > 1)
-            fprintf(stderr, "[PGRAPH-D3D11] TEX: anisotropic filtering %dx\n", v);
-    }
-    return (unsigned)v;
+    return (unsigned)d3d8_mods_get(D3D8_MOD_ANISO);
 }
 
 /* The sampler for `stage`'s address and filter registers (xemu stores both
@@ -1386,6 +1372,16 @@ static ID3D11SamplerState *get_stage_sampler(int stage, const TexCacheEntry *te)
     D3D11_SAMPLER_DESC sd;
     HRESULT hr;
     int i;
+    static unsigned built_aniso;
+
+    if (built_aniso != tex_opt_aniso()) {   /* the key has no room for the level */
+        built_aniso = tex_opt_aniso();
+        for (i = 0; i < SAMPLER_CACHE_SIZE; i++) {
+            if (g_sampler_cache[i].state)
+                ID3D11SamplerState_Release(g_sampler_cache[i].state);
+            memset(&g_sampler_cache[i], 0, sizeof(g_sampler_cache[i]));
+        }
+    }
 
     for (i = 0; i < SAMPLER_CACHE_SIZE; i++) {
         SamplerCacheEntry *e = &g_sampler_cache[i];
@@ -2026,6 +2022,23 @@ static TexCacheEntry *resolve_texture_stage(int stage)
     TexCacheEntry *entry;
     uint32_t key;
     int i, slot;
+    static int built_automips = -1;
+
+    /* Uploaded textures keep the chain they were built with, so re-upload them
+     * from guest RAM. A surface view (no levels of its own) is left alone. */
+    if (built_automips != tex_opt_automips()) {
+        if (built_automips >= 0) {
+            for (i = 0; i < TEX_CACHE_SIZE; i++) {
+                TexCacheEntry *e = &g_tex_cache[i];
+                if (!e->in_use || !e->mip_levels)
+                    continue;
+                if (e->srv) ID3D11ShaderResourceView_Release(e->srv);
+                if (e->tex2d) ID3D11Texture2D_Release(e->tex2d);
+                memset(e, 0, sizeof(*e));
+            }
+        }
+        built_automips = tex_opt_automips();
+    }
 
     if (stage < 0 || stage >= 4 || !g_pg.tex[stage].enabled)
         return NULL;
@@ -2344,6 +2357,20 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
     return idx;
 }
 
+static int fog_active(void)
+{
+    return g_pg.fog_enable && !g_dbg.nofog && d3d8_mods_get(D3D8_MOD_FOG_INTENSITY) > 0;
+}
+
+/* Breakdown's glow: the 256x256 blur surface added once over a finished frame.
+ * The surface address is that title's. */
+static int is_bloom_composite(void)
+{
+    return g_pg.blend_enable && g_pg.blend_sfactor == 1 && g_pg.blend_dfactor == 1 &&
+           g_pg.tex[0].enabled && g_pg.tex[0].offset == 0x021CA000 &&
+           g_pg.surf_color_offset != 0x021CA000;
+}
+
 /* Depth-range top for the bound zeta format, the value oPos.z is divided by
  * when SET_CLIP_MAX hasn't been written. */
 static float surface_zmax(void)
@@ -2463,7 +2490,10 @@ static int bind_targets(int clearing, uint32_t clear_flags)
         d3d8_states_set_scissor(TRUE);
     }
     d3d8_vsh_set_surface((float)w, (float)h, surface_zmax());
-    d3d8_vsh_set_fog(g_pg.fog_enable && !g_dbg.nofog, g_pg.fog_mode, g_pg.fog_param[0], g_pg.fog_param[1]);
+    /* Every fog mode reads distance * param[1], so dividing param[1] moves the
+     * whole curve out by that much. */
+    d3d8_vsh_set_fog(fog_active(), g_pg.fog_mode, g_pg.fog_param[0],
+                     g_pg.fog_param[1] * 100.0f / (float)d3d8_mods_get(D3D8_MOD_FOG_DISTANCE));
     return 1;
 }
 
@@ -2706,12 +2736,21 @@ static void clear_surface(uint32_t param)
 static const char k_gamma_hlsl[] =
     "Texture2D<float4> frame : register(t0);\n"
     "Texture2D<float4> ramp  : register(t1);\n"
+    "SamplerState frameLinear : register(s0);\n"
+    "cbuffer Blit : register(b0) { float4 blit; };\n"   /* x: source width / shown width; y: left edge */
     "float4 vs_main(uint id : SV_VertexID) : SV_POSITION {\n"
     "    float2 t = float2((id & 1) ? 1.0 : 0.0, (id & 2) ? 1.0 : 0.0);\n"
     "    return float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);\n"
     "}\n"
     "float4 ps_main(float4 pos : SV_POSITION) : SV_TARGET {\n"
-    "    float4 c = frame.Load(int3(pos.xy, 0));\n"
+    "    float4 c;\n"
+    "    if (blit.x == 1.0) {\n"
+    "        c = frame.Load(int3(pos.x - blit.y, pos.y, 0));\n"
+    "    } else {\n"
+    "        uint fw, fh;\n"
+    "        frame.GetDimensions(fw, fh);\n"
+    "        c = frame.SampleLevel(frameLinear, float2(pos.x * blit.x / fw, pos.y / fh), 0);\n"
+    "    }\n"
     "    uint3 i = (uint3)(saturate(c.rgb) * 255.0 + 0.5);\n"
     "    return float4(ramp.Load(int3(i.r, 0, 0)).r, ramp.Load(int3(i.g, 0, 0)).g,\n"
     "                  ramp.Load(int3(i.b, 0, 0)).b, c.a);\n"
@@ -2719,6 +2758,8 @@ static const char k_gamma_hlsl[] =
 
 static ID3D11VertexShader *g_gamma_vs;
 static ID3D11PixelShader *g_gamma_ps;
+static ID3D11Buffer *g_gamma_blit_cb;
+static ID3D11SamplerState *g_gamma_linear;
 static ID3D11Texture2D *g_gamma_tex;       /* 256x1, the ramp */
 static ID3D11ShaderResourceView *g_gamma_srv;
 static uint8_t g_gamma_cur[256*3];
@@ -2731,7 +2772,7 @@ static int gamma_init(void)
     D3D11_TEXTURE2D_DESC td;
     HRESULT hr;
 
-    if (g_gamma_vs && g_gamma_ps && g_gamma_srv)
+    if (g_gamma_vs && g_gamma_ps && g_gamma_srv && g_gamma_blit_cb && g_gamma_linear)
         return 1;
     if (g_gamma_failed || !dev)
         return 0;
@@ -2771,6 +2812,21 @@ static int gamma_init(void)
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)g_gamma_tex,
                                                      NULL, &g_gamma_srv)))
         return 0;
+    {
+        D3D11_BUFFER_DESC cbd;
+        D3D11_SAMPLER_DESC sd;
+        memset(&cbd, 0, sizeof(cbd));
+        cbd.ByteWidth = 16;
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        memset(&sd, 0, sizeof(sd));
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(ID3D11Device_CreateBuffer(dev, &cbd, NULL, &g_gamma_blit_cb)) ||
+            FAILED(ID3D11Device_CreateSamplerState(dev, &sd, &g_gamma_linear)))
+            return 0;
+    }
     memset(g_gamma_cur, 0, sizeof(g_gamma_cur));   /* forces the first upload */
     g_gamma_failed = 0;
     return g_gamma_vs && g_gamma_ps;
@@ -2779,8 +2835,9 @@ static int gamma_init(void)
 /* Draw the frame surface through the ramp into the back buffer. Returns 0
  * when it could not, so the caller falls back to the plain copy. */
 static int present_gamma(Surface *s, ID3D11RenderTargetView *bb_rtv,
-                         const uint8_t *pal, UINT w, UINT h)
+                         const uint8_t *pal, UINT x, UINT w, UINT h, UINT src_w)
 {
+    float blit[4] = { (float)src_w / (float)w, (float)x, 0.0f, 0.0f };
     ID3D11Device *dev = d3d8_GetD3D11Device();
     ID3D11DeviceContext *ctx = d3d8_GetD3D11Context();
     static ID3D11Texture2D *srv_tex;          /* surface the view below is of */
@@ -2838,12 +2895,15 @@ static int present_gamma(Surface *s, ID3D11RenderTargetView *bb_rtv,
         FAILED(ID3D11Device_CreateRasterizerState(dev, &rd, &rs)))
         goto out;
 
-    vp.TopLeftX = 0.0f;
+    vp.TopLeftX = (float)x;
     vp.TopLeftY = 0.0f;
     vp.Width = (float)w;
     vp.Height = (float)h;
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)g_gamma_blit_cb, 0, NULL, blit, 0, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &g_gamma_blit_cb);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &g_gamma_linear);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 2, null_srv);
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &bb_rtv, NULL);
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
@@ -2885,14 +2945,10 @@ out:
 static const uint8_t *brightness_curve(void)
 {
     static uint8_t curve[256];
-    static long built = -2, env = -2;
+    static long built = -2;
     long b;
     int i;
-    if (env == -2) {
-        const char *e = getenv("XBOXRECOMP_BRIGHTNESS");
-        env = e && *e ? strtol(e, NULL, 10) : 0;
-    }
-    b = g_dbg.brightness != BRIGHTNESS_UNSET ? g_dbg.brightness : env;
+    b = g_dbg.brightness != BRIGHTNESS_UNSET ? g_dbg.brightness : d3d8_mods_get(D3D8_MOD_BRIGHTNESS);
     if (b < -90) b = -90;
     if (b > 100) b = 100;
     if (b != built) {
@@ -2924,6 +2980,7 @@ static void present_surface(void)
     Surface *s;
     D3D11_BOX box;
     UINT bw = d3d8_GetBackbufferWidth(), bh = d3d8_GetBackbufferHeight();
+    UINT shown_x = 0, shown_w;
 
     if (!ctx || !bb_rtv || g_present_surf < 0 || !g_surf[g_present_surf].in_use)
         return;
@@ -2960,6 +3017,7 @@ static void present_surface(void)
     box.right = (s->d.width < bw ? s->d.width : bw) * d3d8_GetResScale();
     box.bottom = (s->d.height < bh ? s->d.height : bh) * d3d8_GetResScale();
     box.back = 1;
+    shown_w = box.right;
     {
         const uint8_t *pal = nv2a_get_dac_palette();
         uint8_t lut[256*3];
@@ -2968,12 +3026,31 @@ static void present_surface(void)
             const uint8_t *boost = brightness_curve();
             for (i = 0; i < 256*3; i++)
                 lut[i] = boost[g_dbg.nogamma ? (uint8_t)(i / 3) : pal[i]];
+        } else {
+            for (i = 0; i < 256*3; i++)
+                lut[i] = (uint8_t)(i / 3);
         }
-        if (!pal || gamma_is_neutral(lut) ||
-            !present_gamma(s, bb_rtv, lut, box.right, box.bottom))
+        if (d3d8_mods_widescreen()) {
+            /* The buffer is wider than the frame: stretch a frame with the wide
+             * camera over it, centre anything else between black bars. */
+            D3D11_TEXTURE2D_DESC bd;
+            ID3D11Texture2D_GetDesc((ID3D11Texture2D *)bb, &bd);
+            if (!d3d8_mods_wide_view()) {
+                float black[4] = { 0, 0, 0, 1 };
+                ID3D11DeviceContext_ClearRenderTargetView(ctx, bb_rtv, black);
+                shown_x = (bd.Width - box.right) / 2;
+                shown_w = box.right;
+            } else {
+                shown_w = bd.Width;
+            }
+            present_gamma(s, bb_rtv, lut, shown_x, shown_w, box.bottom, box.right);
+        } else if (!pal || gamma_is_neutral(lut) ||
+            !present_gamma(s, bb_rtv, lut, 0, box.right, box.bottom, box.right))
             ID3D11DeviceContext_CopySubresourceRegion(ctx, bb, 0, 0, 0, 0,
                                                       (ID3D11Resource *)s->tex, 0, &box);
     }
+    d3d8_mods_draw(bb_rtv, shown_x, shown_w, box.bottom);
+    g_bound_color = g_bound_zeta = -2;   /* may have changed the targets, as present_gamma does */
     ID3D11Resource_Release(bb);
 }
 
@@ -3384,6 +3461,13 @@ static int bind_pixel_stage(void)
     k.fog_color[1] = ((g_pg.psh.fog_color >> 8) & 0xFF) / 255.0f;
     k.fog_color[2] = ((g_pg.psh.fog_color >> 16) & 0xFF) / 255.0f;
     k.fog_color[3] = ((g_pg.psh.fog_color >> 24) & 0xFF) / 255.0f;
+    if (g_pg.fog_enable) {
+        float lift = d3d8_mods_get(D3D8_MOD_FOG_BRIGHTNESS) / 100.0f;
+        for (i = 0; i < 3; i++)
+            k.fog_color[i] += (1.0f - k.fog_color[i]) * lift;
+    }
+    k.fog_intensity = d3d8_mods_get(D3D8_MOD_FOG_INTENSITY) / 100.0f;
+    k.color_scale = is_bloom_composite() ? d3d8_mods_get(D3D8_MOD_BLOOM) / 100.0f : 1.0f;
     memcpy(k.bump_mat, g_pg.psh.bump_mat, sizeof(k.bump_mat));
     memcpy(k.bump_scale, g_pg.psh.bump_scale, sizeof(k.bump_scale));
     memcpy(k.bump_offset, g_pg.psh.bump_offset, sizeof(k.bump_offset));
@@ -3744,8 +3828,7 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
         g_pg.blend_dfactor == 0x0001 && !g_pg.depth_test && g_pg.tex[1].enabled &&
         g_pg.tex[1].offset == (uint32_t)g_dbg.noglow)
         return;
-    if (g_dbg.post == 1 && g_pg.blend_enable && g_pg.blend_sfactor == 1 && g_pg.blend_dfactor == 1 &&
-        g_pg.tex[0].enabled && g_pg.tex[0].offset == 0x021CA000 && g_pg.surf_color_offset != 0x021CA000)
+    if ((g_dbg.post == 1 || !d3d8_mods_get(D3D8_MOD_BLOOM)) && is_bloom_composite())
         return;
     if (g_dbg.post == 2 && !g_pg.blend_enable && g_pg.tex[1].enabled && g_pg.tex[1].offset == 0x021CA000 &&
         g_pg.tex[0].enabled && g_pg.tex[0].offset != 0x021CA000 && g_pg.surf_color_offset != 0x021CA000)
@@ -3911,7 +3994,7 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
         ffs.normalization = g_pg.ff.normalization;
         ffs.lighting = g_pg.ff.lighting;
         ffs.specular_enable = g_pg.ff.specular_enable;
-        ffs.fog_enable = g_pg.fog_enable && !g_dbg.nofog;
+        ffs.fog_enable = fog_active();
         ffs.foggen = g_pg.ff.foggen;
         memcpy(ffs.texmat_enable, g_pg.ff.texmat_enable, sizeof(ffs.texmat_enable));
         memcpy(ffs.texgen, g_pg.ff.texgen, sizeof(ffs.texgen));

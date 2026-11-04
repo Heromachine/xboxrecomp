@@ -16,6 +16,7 @@
  */
 
 #include "d3d8_internal.h"
+#include "d3d8_mods.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>   /* getenv/strtol, for the frame dump below */
@@ -196,7 +197,7 @@ ID3D11DeviceContext *d3d8_GetD3D11Context(void) { return g_device_state.d3d11_co
 IDXGISwapChain      *d3d8_GetSwapChain(void) { return g_device_state.swap_chain; }
 ID3D11RenderTargetView *d3d8_GetDefaultRTV(void) { return g_device_state.default_rtv; }
 HWND                 d3d8_GetHWND(void) { return g_device_state.hwnd; }
-/* XBOXRECOMP_RES_SCALE=<1..4>: render every target, and the swap chain, at
+/* XBOXRECOMP_RES_SCALE=<1..4>, or the Mods menu: render every target, and the swap chain, at
  * this multiple of the guest's size. Everything that talks to the guest --
  * surface sizes, viewports in guest pixels, d3d8_GetBackbufferWidth() --
  * stays in guest units; only the D3D11 objects and the viewports set on
@@ -205,10 +206,7 @@ UINT d3d8_GetResScale(void)
 {
     static int scale = -1;
     if (scale < 0) {
-        const char *e = getenv("XBOXRECOMP_RES_SCALE");
-        scale = e && *e ? atoi(e) : 1;
-        if (scale < 1) scale = 1;
-        if (scale > 4) scale = 4;
+        scale = d3d8_mods_get(D3D8_MOD_RESOLUTION);
         if (scale > 1)
             fprintf(stderr, "D3D8: rendering at %dx the guest resolution\n", scale);
     }
@@ -260,6 +258,12 @@ static HRESULT d3d11_create_device_and_swap_chain(
     scd.BufferCount = pp->BackBufferCount ? pp->BackBufferCount : 1;
     scd.BufferDesc.Width = (pp->BackBufferWidth ? pp->BackBufferWidth : 640) * d3d8_GetResScale();
     scd.BufferDesc.Height = (pp->BackBufferHeight ? pp->BackBufferHeight : 480) * d3d8_GetResScale();
+    state->width = scd.BufferDesc.Width / d3d8_GetResScale();
+    state->height = scd.BufferDesc.Height / d3d8_GetResScale();
+    /* Widescreen: guest units and the surfaces stay as they were; present_surface
+     * stretches the frame into this wider buffer, or centres a flat one. */
+    if (d3d8_mods_widescreen())
+        scd.BufferDesc.Width = scd.BufferDesc.Height * 16 / 9;
     scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     scd.BufferDesc.RefreshRate.Numerator = 60;
     scd.BufferDesc.RefreshRate.Denominator = 1;
@@ -304,8 +308,6 @@ static HRESULT d3d11_create_device_and_swap_chain(
     }
 
     state->hwnd = pp->hDeviceWindow;
-    state->width = scd.BufferDesc.Width / d3d8_GetResScale();
-    state->height = scd.BufferDesc.Height / d3d8_GetResScale();
 
     /* At a scale above 1, open the window at the scaled size too (within the
      * desktop work area), so the extra pixels reach the screen instead of
@@ -320,7 +322,7 @@ static HRESULT d3d11_create_device_and_swap_chain(
             LONG maxw = wa.right - wa.left, maxh = wa.bottom - wa.top;
             AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)exstyle);
             if (r.right - r.left > maxw || r.bottom - r.top > maxh) {
-                /* Too big: the largest 4:3-preserving client that fits. */
+                /* Too big: the largest client of the same shape that fits. */
                 LONG cw = (LONG)scd.BufferDesc.Width, ch = (LONG)scd.BufferDesc.Height;
                 LONG fw = maxw - ((r.right - r.left) - cw), fh = maxh - ((r.bottom - r.top) - ch);
                 if (fw * ch > fh * cw) fw = fh * cw / ch; else fh = fw * ch / cw;

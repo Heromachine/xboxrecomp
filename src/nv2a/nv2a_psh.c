@@ -600,6 +600,9 @@ static const char k_preamble[] =
     "    float  depthOffset;\n"
     "    float  depthFactor;\n"
     "    float4 texScale;\n"
+    "    float  colorScale;\n"
+    "    float  fogIntensity;\n"
+    "    float2 modsPad;\n"
     "};\n"
     /* The same order as d3d8_vsh.c's VS_OUT: D3D11 links stages by
      * position, so every field up to the last one read must be present. */
@@ -694,7 +697,7 @@ int nv2a_psh_generate(const NV2APshState *s, char *buf, size_t cap)
 
     sb_printf(&vars, "float4 pD0 = input.d0;\n");
     sb_printf(&vars, "float4 pD1 = input.d1;\n");
-    sb_printf(&vars, "float4 pFog = float4(fogColor.rgb, saturate(input.fog));\n");
+    sb_printf(&vars, "float4 pFog = float4(fogColor.rgb, lerp(1.0, saturate(input.fog), fogIntensity));\n");
     sb_printf(&vars, "float4 pT0 = input.tc0;\n");
     sb_printf(&vars, "float4 pT1 = input.tc1;\n");
     sb_printf(&vars, "float4 pT2 = input.tc2;\n");
@@ -788,6 +791,7 @@ int nv2a_psh_generate(const NV2APshState *s, char *buf, size_t cap)
     case 4: sb_printf(&out, "fragColor.rgb = t1.rgb; fragColor.a = 1.0;\n"); break;
     default: break;
     }
+    sb_printf(&out, "fragColor.rgb *= colorScale;\n");
     sb_printf(&out, "return fragColor;\n}\n");
 
     if (out.overflow || vars.overflow || code.overflow)
