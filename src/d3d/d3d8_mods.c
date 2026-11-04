@@ -43,6 +43,7 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "RESOLUTION", "RESOLUTION", "RENDER SIZE. APPLIES THE NEXT TIME THE GAME STARTS.", MOD_LINEAR, 1, 4, 1 },
     { "FOV", "FIELD OF VIEW", "HOW WIDE THE VIEW IS, IN DEGREES. THE ORIGINAL IS 65.", MOD_LINEAR, 65, 100, 5 },
     { "WIDESCREEN", "WIDESCREEN", "16 BY 9 PICTURE. APPLIES THE NEXT TIME THE GAME STARTS.", MOD_TOGGLE, 0, 1, 1 },
+    { "FAST_PICKUPS", "FAST PICKUPS", "SPEEDS UP SODA AND RATIONS AND PRESSES THE SECOND X FOR YOU.", MOD_LINEAR, 100, 400, 25 },
 };
 
 /* The page's last row is an action, not a setting. */
@@ -99,6 +100,7 @@ static BOOL CALLBACK settings_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
     g_values[D3D8_MOD_RESOLUTION] = env_int("XBOXRECOMP_RES_SCALE", 1);
     g_values[D3D8_MOD_FOV] = 65;
     g_values[D3D8_MOD_WIDESCREEN] = 0;
+    g_values[D3D8_MOD_FAST_PICKUPS] = 100;
     for (i = 0; i < D3D8_MOD_COUNT; i++)
         g_defaults[i] = clamp_value((D3D8ModId)i, g_values[i]);
 
@@ -540,6 +542,10 @@ static void value_text(D3D8ModId id, char *out, size_t n)
     case D3D8_MOD_FOV:
         snprintf(out, n, "%d", v);
         break;
+    case D3D8_MOD_FAST_PICKUPS:
+        if (v <= 100) snprintf(out, n, "OFF");
+        else snprintf(out, n, "%d%%", v);
+        break;
     default:
         snprintf(out, n, "%s", v ? "ON" : "OFF");
         break;
@@ -574,7 +580,7 @@ static void build_page(void)
     for (i = 0; i < D3D8_MOD_COUNT; i++) {
         const ModItem *it = &k_items[i];
         int on = i == g_page_row;
-        float top = 151.0f + i * 22.0f, mid = top + 10.5f;
+        float top = 151.0f + i * 20.0f, mid = top + 10.5f;
         ModColor ink = on ? k_text_on : k_text_dim;
 
         row_bar(top, on);
@@ -592,11 +598,11 @@ static void build_page(void)
     }
     {
         int on = g_page_row == MOD_RESET_ROW;
-        float top = 151.0f + MOD_RESET_ROW * 22.0f;
+        float top = 151.0f + MOD_RESET_ROW * 20.0f;
         row_bar(top, on);
         text_centered(top + 10.5f, "SET TO DEFAULTS", &k_font_row, on ? k_text_on : k_text_dim);
     }
-    text_centered(401, g_page_row == MOD_RESET_ROW ? "RETURNS EVERY MOD TO ITS DEFAULT."
+    text_centered(403, g_page_row == MOD_RESET_ROW ? "RETURNS EVERY MOD TO ITS DEFAULT."
                                                    : k_items[g_page_row].about,
                   &k_font_about, k_text_about);
 }

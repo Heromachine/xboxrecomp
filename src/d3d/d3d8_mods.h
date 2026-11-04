@@ -28,6 +28,7 @@ typedef enum {
     D3D8_MOD_RESOLUTION,
     D3D8_MOD_FOV,              /* degrees; only a title that hooks it reacts */
     D3D8_MOD_WIDESCREEN,       /* use d3d8_mods_widescreen(), not the live value */
+    D3D8_MOD_FAST_PICKUPS,     /* percent of normal speed; 100 is off; only a title that hooks it reacts */
     D3D8_MOD_COUNT
 } D3D8ModId;
 
