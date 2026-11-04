@@ -81,6 +81,72 @@ static const path_rule s_rules[] = {
 
 static WCHAR s_game_dir[MAX_PATH];
 static WCHAR s_save_dir[MAX_PATH];
+
+/* A save's folder under UserData is a hash of its name, in 12 hex digits.
+ * Builds before the lifter's shrd fix ORed the hash's high word into the last
+ * digit, so GAME 02 to GAME 05 shared one folder and each new save replaced the
+ * last. The title now looks for the right name, so saves in a folder with the
+ * wrong one get renamed. Only a folder whose name is exactly that wrong result
+ * for the name inside it is touched, and never over an existing folder. */
+static unsigned long long save_name_hash(const WCHAR *name, size_t len)
+{
+    unsigned long long v = 0;
+    size_t i;
+    for (i = 0; i < len; i++)
+        v = ((v << 16) + name[i]) % 0xFFFFFFFFFFC5ULL;
+    return v;
+}
+
+static void migrate_save_folders(void)
+{
+    WCHAR pattern[MAX_PATH], meta[MAX_PATH], from[MAX_PATH], to[MAX_PATH], text[80];
+    WIN32_FIND_DATAW fd;
+    HANDLE find;
+
+    swprintf_s(pattern, MAX_PATH, L"%s\\UserData\\*", s_save_dir);
+    find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        HANDLE f;
+        DWORD got = 0;
+        const WCHAR *name, *end;
+        unsigned long long hash;
+        WCHAR wrong[16], right[16];
+
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcslen(fd.cFileName) != 12)
+            continue;
+        swprintf_s(meta, MAX_PATH, L"%s\\UserData\\%s\\SaveMeta.xbx", s_save_dir, fd.cFileName);
+        f = CreateFileW(meta, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE)
+            continue;
+        memset(text, 0, sizeof(text));
+        ReadFile(f, text, sizeof(text) - sizeof(WCHAR), &got, NULL);
+        CloseHandle(f);
+        name = wcsstr(text, L"Name=");
+        if (!name)
+            continue;
+        name += 5;
+        end = name;
+        while (*end && *end != L'\r' && *end != L'\n')
+            end++;
+        hash = save_name_hash(name, (size_t)(end - name));
+        swprintf_s(right, 16, L"%012llX", hash);
+        swprintf_s(wrong, 16, L"%011llX%X", hash >> 4,
+                   (unsigned)((hash | (hash >> 32)) & 0xF));
+        if (wcscmp(wrong, right) == 0 || _wcsicmp(fd.cFileName, wrong) != 0)
+            continue;
+        swprintf_s(from, MAX_PATH, L"%s\\UserData\\%s", s_save_dir, fd.cFileName);
+        swprintf_s(to, MAX_PATH, L"%s\\UserData\\%s", s_save_dir, right);
+        if (MoveFileW(from, to))
+            fprintf(stderr, "[SAVE] moved %ls to %ls (%.*ls)\n", fd.cFileName, right,
+                    (int)(end - name), name);
+        else
+            fprintf(stderr, "[SAVE] could not move %ls to %ls: error %lu\n", fd.cFileName, right,
+                    GetLastError());
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
 static BOOL  s_initialized = FALSE;
 
 void xbox_path_init(const char* game_dir, const char* save_dir)
@@ -141,6 +207,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             SHCreateDirectoryExW(NULL, dir, NULL);
         }
     }
+    migrate_save_folders();
 
     /* Back \Device\Harddisk0\partition0 with a real 512KB file.
      *

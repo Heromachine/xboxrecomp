@@ -824,6 +824,17 @@ def detect_seh_helpers(func_db, xbe_data, verbose=False):
     return prolog, epilog
 
 
+def _double_shift_expr(dst, dst_op, src, src_op, cnt):
+    """shld/shrd. The hardware takes the count mod 32 and a count of 0 leaves the
+    destination alone. In C the other half would shift by 32: undefined, and on
+    x86 it ORs the source in whole, which is how Breakdown's save folder names
+    came out wrong. A constant count is never 0 in practice, so stays simple."""
+    if cnt[:1].isdigit():
+        return f"({dst} {dst_op} {cnt}) | ({src} {src_op} (32 - {cnt}))"
+    c = f"({cnt} & 31)"
+    return f"{c} ? (({dst} {dst_op} {c}) | ({src} {src_op} (32 - {c}))) : {dst}"
+
+
 class Lifter:
     """Translates x86 instructions to C statements."""
 
@@ -1426,7 +1437,7 @@ class Lifter:
         src = _fmt_operand_read(ops[1])
         cnt = _fmt_operand_read(ops[2])
         return [_fmt_operand_write(ops[0],
-            f"({dst} << {cnt}) | ({src} >> (32 - {cnt}))") + " /* shld */"]
+            _double_shift_expr(dst, "<<", src, ">>", cnt)) + " /* shld */"]
 
     def _lift_shrd(self, insn, ops):
         """SHRD: double-precision shift right."""
@@ -1436,7 +1447,7 @@ class Lifter:
         src = _fmt_operand_read(ops[1])
         cnt = _fmt_operand_read(ops[2])
         return [_fmt_operand_write(ops[0],
-            f"({dst} >> {cnt}) | ({src} << (32 - {cnt}))") + " /* shrd */"]
+            _double_shift_expr(dst, ">>", src, "<<", cnt)) + " /* shrd */"]
 
     def _lift_imul(self, insn, ops):
         nops = len(ops)
