@@ -43,12 +43,36 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "RESOLUTION", "RESOLUTION", "RENDER SIZE. APPLIES THE NEXT TIME THE GAME STARTS.", MOD_LINEAR, 1, 4, 1 },
     { "FOV", "FIELD OF VIEW", "HOW WIDE THE VIEW IS, IN DEGREES. THE ORIGINAL IS 65.", MOD_LINEAR, 65, 100, 5 },
     { "WIDESCREEN", "WIDESCREEN", "16 BY 9 PICTURE. APPLIES THE NEXT TIME THE GAME STARTS.", MOD_TOGGLE, 0, 1, 1 },
-    { "FAST_PICKUPS", "FAST PICKUPS", "SPEEDS UP SODA AND RATIONS AND PRESSES THE SECOND X FOR YOU.", MOD_LINEAR, 100, 400, 25 },
+    { "FAST_PICKUPS", "FAST PICKUPS", "FASTER FOOD, GUNS, AMMO. ENEMIES SPEED UP DURING PICKUPS.", MOD_LINEAR, 100, 400, 25 },
 };
 
-/* The page's last row is an action, not a setting. */
-#define MOD_RESET_ROW D3D8_MOD_COUNT
-#define MOD_PAGE_ROWS (D3D8_MOD_COUNT + 1)
+typedef struct {
+    const char *label;
+    const char *title;
+    const char *about;
+    const D3D8ModId *items;
+    int count;
+} ModCategory;
+
+static const D3D8ModId k_display[] = {
+    D3D8_MOD_RESOLUTION, D3D8_MOD_WIDESCREEN, D3D8_MOD_FOV,
+    D3D8_MOD_BRIGHTNESS, D3D8_MOD_MIPMAPS, D3D8_MOD_ANISO,
+};
+static const D3D8ModId k_effects[] = {
+    D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
+};
+static const D3D8ModId k_gameplay[] = { D3D8_MOD_FAST_PICKUPS };
+
+#define MOD_CATEGORY_COUNT 3
+static const ModCategory k_categories[MOD_CATEGORY_COUNT] = {
+    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW AND TEXTURE QUALITY.", k_display, 6 },
+    { "EFFECTS", "MODS - EFFECTS", "BLOOM AND FOG.", k_effects, 4 },
+    { "GAMEPLAY", "MODS - GAMEPLAY", "CHANGES TO HOW THE GAME PLAYS.", k_gameplay, 1 },
+};
+
+/* The list's last row is an action, not a category. */
+#define MOD_RESET_ROW MOD_CATEGORY_COUNT
+#define MOD_LIST_ROWS (MOD_CATEGORY_COUNT + 1)
 
 static volatile int g_values[D3D8_MOD_COUNT];
 static int g_defaults[D3D8_MOD_COUNT];   /* the values without a mods.ini */
@@ -189,6 +213,7 @@ static volatile LONGLONG g_list_seen_ms;
 static volatile int g_row_focus;
 static volatile int g_page_open;
 static volatile int g_page_row;
+static volatile int g_page_category;    /* below zero: the list of categories */
 
 void d3d8_mods_list_seen(void)
 {
@@ -203,6 +228,7 @@ void d3d8_mods_set_row_focus(int focused)
 void d3d8_mods_open_page(void)
 {
     settings_ensure_loaded();
+    g_page_category = -1;
     g_page_row = 0;
     g_page_open = 1;
     fprintf(stderr, "[MODS] page open\n");
@@ -241,7 +267,7 @@ static void reset_values(void)
     settings_save();
 }
 
-D3D8ModsSound d3d8_mods_input(unsigned buttons)
+static D3D8ModsSound list_input(unsigned buttons)
 {
     int row = g_page_row;
     if (buttons & D3D8_MODS_BACK) {
@@ -249,27 +275,56 @@ D3D8ModsSound d3d8_mods_input(unsigned buttons)
         return D3D8_MODS_SOUND_BACK;
     }
     if (buttons & D3D8_MODS_UP) {
-        g_page_row = row > 0 ? row - 1 : MOD_PAGE_ROWS - 1;
+        g_page_row = row > 0 ? row - 1 : MOD_LIST_ROWS - 1;
         return D3D8_MODS_SOUND_MOVE;
     }
     if (buttons & D3D8_MODS_DOWN) {
-        g_page_row = row < MOD_PAGE_ROWS - 1 ? row + 1 : 0;
+        g_page_row = row < MOD_LIST_ROWS - 1 ? row + 1 : 0;
         return D3D8_MODS_SOUND_MOVE;
     }
+    if (!(buttons & D3D8_MODS_ACCEPT))
+        return D3D8_MODS_SOUND_NONE;
     if (row == MOD_RESET_ROW) {
-        if (!(buttons & D3D8_MODS_ACCEPT))
-            return D3D8_MODS_SOUND_NONE;
         reset_values();
-        return D3D8_MODS_SOUND_ACCEPT;
+    } else {
+        g_page_row = 0;
+        g_page_category = row;
+    }
+    return D3D8_MODS_SOUND_ACCEPT;
+}
+
+static D3D8ModsSound category_input(unsigned buttons, const ModCategory *c)
+{
+    int row = g_page_row;
+    D3D8ModId id = c->items[row];
+    if (buttons & D3D8_MODS_BACK) {
+        int back_to = g_page_category;
+        g_page_category = -1;
+        g_page_row = back_to;
+        return D3D8_MODS_SOUND_BACK;
+    }
+    if (buttons & D3D8_MODS_UP) {
+        g_page_row = row > 0 ? row - 1 : c->count - 1;
+        return D3D8_MODS_SOUND_MOVE;
+    }
+    if (buttons & D3D8_MODS_DOWN) {
+        g_page_row = row < c->count - 1 ? row + 1 : 0;
+        return D3D8_MODS_SOUND_MOVE;
     }
     if (buttons & (D3D8_MODS_LEFT | D3D8_MODS_RIGHT))
-        return step_value((D3D8ModId)row, buttons & D3D8_MODS_RIGHT ? 1 : -1)
+        return step_value(id, buttons & D3D8_MODS_RIGHT ? 1 : -1)
                ? D3D8_MODS_SOUND_MOVE : D3D8_MODS_SOUND_NONE;
-    if ((buttons & D3D8_MODS_ACCEPT) && k_items[row].kind == MOD_TOGGLE) {
-        step_value((D3D8ModId)row, 1);
+    if ((buttons & D3D8_MODS_ACCEPT) && k_items[id].kind == MOD_TOGGLE) {
+        step_value(id, 1);
         return D3D8_MODS_SOUND_ACCEPT;
     }
     return D3D8_MODS_SOUND_NONE;
+}
+
+D3D8ModsSound d3d8_mods_input(unsigned buttons)
+{
+    int category = g_page_category;
+    return category < 0 ? list_input(buttons) : category_input(buttons, &k_categories[category]);
 }
 
 /* ── Stroked font ─────────────────────────────────────────────────── */
@@ -569,42 +624,69 @@ static float slider_position(D3D8ModId id)
     return (float)(v - it->min) / (float)(it->max - it->min);
 }
 
-static void build_page(void)
+/* Input may move the row between the draw's reads, so each page limits its own. */
+static void build_list(int row)
+{
+    int i;
+
+    if (row >= MOD_LIST_ROWS)
+        row = MOD_LIST_ROWS - 1;
+    rect(62, 146, 580, 410, k_panel);
+    rect(66, 116, 576, 137, k_head_fill);
+    text_centered(126.5f, "MODS", &k_font_row, k_head_text);
+    for (i = 0; i < MOD_LIST_ROWS; i++) {
+        int on = i == row;
+        /* One empty row keeps the reset apart from the categories. */
+        float top = 151.0f + (i == MOD_RESET_ROW ? i + 1 : i) * 20.0f;
+        row_bar(top, on);
+        text_centered(top + 10.5f, i == MOD_RESET_ROW ? "SET TO DEFAULTS" : k_categories[i].label,
+                      &k_font_row, on ? k_text_on : k_text_dim);
+    }
+    text_centered(403, row == MOD_RESET_ROW ? "RETURNS EVERY MOD TO ITS DEFAULT." : k_categories[row].about,
+                  &k_font_about, k_text_about);
+}
+
+static void build_category(const ModCategory *c, int row)
 {
     char value[16];
     int i;
 
+    if (row >= c->count)
+        row = c->count - 1;
     rect(62, 146, 580, 410, k_panel);
     rect(66, 116, 576, 137, k_head_fill);
-    text_centered(126.5f, "MODS", &k_font_row, k_head_text);
-    for (i = 0; i < D3D8_MOD_COUNT; i++) {
-        const ModItem *it = &k_items[i];
-        int on = i == g_page_row;
+    text_centered(126.5f, c->title, &k_font_row, k_head_text);
+    for (i = 0; i < c->count; i++) {
+        D3D8ModId id = c->items[i];
+        const ModItem *it = &k_items[id];
+        int on = i == row;
         float top = 151.0f + i * 20.0f, mid = top + 10.5f;
         ModColor ink = on ? k_text_on : k_text_dim;
 
         row_bar(top, on);
         text(84, mid, it->label, &k_font_row, ink);
-        value_text((D3D8ModId)i, value, sizeof(value));
+        value_text(id, value, sizeof(value));
         if (it->kind == MOD_TOGGLE) {
             text(558 - text_width(value, &k_font_row), mid, value, &k_font_row, ink);
         } else {
-            float x0 = 368, x1 = 490, knob = x0 + (x1 - x0) * slider_position((D3D8ModId)i);
+            float x0 = 368, x1 = 490, knob = x0 + (x1 - x0) * slider_position(id);
             stroke(x0, mid, x1, mid, 1.3f, on ? k_text_dim : k_track);
             stroke(x0, mid, knob, mid, 1.3f, ink);
             stroke(knob, mid, knob, mid, 4.5f, ink);
             text(558 - text_width(value, &k_font_row), mid, value, &k_font_row, ink);
         }
     }
-    {
-        int on = g_page_row == MOD_RESET_ROW;
-        float top = 151.0f + MOD_RESET_ROW * 20.0f;
-        row_bar(top, on);
-        text_centered(top + 10.5f, "SET TO DEFAULTS", &k_font_row, on ? k_text_on : k_text_dim);
-    }
-    text_centered(403, g_page_row == MOD_RESET_ROW ? "RETURNS EVERY MOD TO ITS DEFAULT."
-                                                   : k_items[g_page_row].about,
-                  &k_font_about, k_text_about);
+    text_centered(403, k_items[c->items[row]].about, &k_font_about, k_text_about);
+}
+
+static void build_page(void)
+{
+    int category = g_page_category;
+    int row = g_page_row;
+    if (category < 0)
+        build_list(row);
+    else
+        build_category(&k_categories[category], row);
 }
 
 static void build_row(void)
@@ -615,7 +697,7 @@ static void build_row(void)
     if (on) {
         /* The title's line for the row it last had stays up; cover it. */
         rect(62, 288, 580, 345, k_panel);
-        text_centered(328, "CHANGE GRAPHICS MODS.", &k_font_about, k_text_about);
+        text_centered(328, "CHANGE GRAPHICS AND GAMEPLAY MODS.", &k_font_about, k_text_about);
     }
 }
 
