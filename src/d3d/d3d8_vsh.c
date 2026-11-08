@@ -821,9 +821,11 @@ static void emit_mac_op(StrBuf *sb, const NV2AVshInstruction *inst)
 }
 
 /**
- * Emit the HLSL for one ILU operation.
+ * Emit the HLSL for one ILU operation. With `deferred` set, only compute the
+ * result into a local `ilu_r` inside an open block; emit_ilu_deferred_write()
+ * stores it and closes the block (see the paired case in the program body).
  */
-static void emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
+static void emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst, int deferred)
 {
     StrBuf expr;
     char expr_buf[512];
@@ -908,7 +910,16 @@ static void emit_ilu_op(StrBuf *sb, const NV2AVshInstruction *inst)
 
     if (expr.overflow)
         sb->overflow = 1;
-    emit_dest_assign(sb, inst->ilu.outputs, expr_buf);
+    if (deferred)
+        sb_append(sb, "    { float4 ilu_r = %s;\n", expr_buf);
+    else
+        emit_dest_assign(sb, inst->ilu.outputs, expr_buf);
+}
+
+static void emit_ilu_deferred_write(StrBuf *sb, const NV2AVshInstruction *inst)
+{
+    emit_dest_assign(sb, inst->ilu.outputs, "ilu_r");
+    sb_append(sb, "    }\n");
 }
 
 /**
@@ -1058,15 +1069,24 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
 
         sb_append(&sb, "\n    /* Instruction %d */\n", i);
 
-        /* MAC operation */
-        if (inst->mac.opcode != NV2A_VSH_MAC_NOP)
+        /* MAC and ILU run in parallel on hardware: both read the registers
+         * as they were before the instruction. The MAC goes first, so it
+         * never sees the ILU's R1 write; a paired ILU computes its result
+         * before the MAC too, since its C operand can be the MAC's
+         * destination. Breakdown's skinned shaders rely on that: they
+         * interleave four lights' 1/attenuation as "R10.y = dp3; R1.x =
+         * rcp R10.y", and reading the new R10.y gave an unused light's
+         * 1/0 = inf, which blew out the hair facing a fire. */
+        if (inst->mac.opcode != NV2A_VSH_MAC_NOP &&
+            inst->ilu.opcode != NV2A_VSH_ILU_NOP) {
+            emit_ilu_op(&sb, inst, 1);
             emit_mac_op(&sb, inst);
-
-        /* ILU operation (executes in parallel with MAC on hardware;
-         * in HLSL they are sequential but semantically equivalent
-         * because ILU reads source C, not MAC destinations) */
-        if (inst->ilu.opcode != NV2A_VSH_ILU_NOP)
-            emit_ilu_op(&sb, inst);
+            emit_ilu_deferred_write(&sb, inst);
+        } else if (inst->mac.opcode != NV2A_VSH_MAC_NOP) {
+            emit_mac_op(&sb, inst);
+        } else if (inst->ilu.opcode != NV2A_VSH_ILU_NOP) {
+            emit_ilu_op(&sb, inst, 0);
+        }
     }
 
     /* Undo the R12 alias */
