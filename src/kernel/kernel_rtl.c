@@ -8,7 +8,9 @@
  */
 
 #include "kernel.h"
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <ctype.h>
@@ -154,38 +156,210 @@ ULONG __stdcall xbox_RtlCompareMemoryUlong(PVOID Source, ULONG Length, ULONG Pat
 }
 
 /* ============================================================================
- * Critical Sections (direct 1:1 mapping)
+ * Critical Sections
  * ============================================================================ */
 
 /*
- * Critical section operations are no-ops for now.
+ * Guest threads run as parallel host threads (bridge_thread_main), so a guest
+ * critical section has to exclude for real. These used to be no-ops, on the
+ * belief that the game ran single-threaded. On 2026-12-02 a Breakdown session
+ * froze with four threads spinning in an XDK list at 0x004442E8 that its
+ * critical section, 0x00444354, should have guarded: two inserts of the same
+ * node had left that node pointing to itself.
  *
- * The Xbox CRITICAL_SECTION is a 20-byte 32-bit structure that's
- * incompatible with the Windows 64-bit CRITICAL_SECTION (40 bytes).
- * Passing Xbox memory pointers to native Windows CS functions would
- * corrupt memory. Since the recompiled game runs single-threaded
- * (all Xbox threads are called synchronously), there's no contention
- * and no-ops are correct.
+ * The Xbox RTL_CRITICAL_SECTION (28 bytes, 32-bit pointers) cannot hold a
+ * Windows one, so each guest section gets a native shadow, looked up by its
+ * address and made on first use (a zeroed static section can be entered
+ * without RtlInitializeCriticalSection ever being called). The guest structure
+ * is not touched. Native sections are recursive, as the Xbox ones are.
  *
- * TODO: If multithreading is needed, implement a shadow CS mapping
- * (Xbox VA → native Windows CRITICAL_SECTION).
+ * XBOXRECOMP_GUEST_CS=0 brings back the no-ops. A [GUESTCS] line every 5 s
+ * reports use and contention, and a wait over 2 s names the section and its
+ * owner, since that is most likely a deadlock.
  */
+
+#define GUEST_CS_SLOTS 4096             /* power of two; filled to 3/4 at most */
+
+typedef struct {
+    void *key;                          /* native address of the guest section */
+    CRITICAL_SECTION cs;
+} guest_cs_shadow;
+
+extern ptrdiff_t g_xbox_mem_offset;
+static guest_cs_shadow g_guest_cs[GUEST_CS_SLOTS];
+static SRWLOCK g_guest_cs_table = SRWLOCK_INIT;
+static CRITICAL_SECTION g_guest_cs_overflow;   /* shared once the table is full */
+static LONG g_guest_cs_count;
+static INIT_ONCE g_guest_cs_once = INIT_ONCE_STATIC_INIT;
+static int g_guest_cs_on;
+static volatile LONG g_guest_cs_enters, g_guest_cs_contended, g_guest_cs_bad_leaves;
+static volatile LONG g_guest_cs_bad_total;
+static volatile LONG64 g_guest_cs_wait_ticks, g_guest_cs_max_wait;
+static LARGE_INTEGER g_guest_cs_freq;
+
+static uint32_t guest_cs_va(const void *p)
+{
+    return (uint32_t)((uintptr_t)p - (uintptr_t)g_xbox_mem_offset);
+}
+
+static DWORD WINAPI guest_cs_report_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        Sleep(5000);
+        LONG enters = InterlockedExchange(&g_guest_cs_enters, 0);
+        LONG contended = InterlockedExchange(&g_guest_cs_contended, 0);
+        LONG bad = InterlockedExchange(&g_guest_cs_bad_leaves, 0);
+        LONG64 wait = InterlockedExchange64(&g_guest_cs_wait_ticks, 0);
+        LONG64 mx = InterlockedExchange64(&g_guest_cs_max_wait, 0);
+        fprintf(stderr, "[GUESTCS] %ld enters, %ld contended, waited %.1f ms "
+                "(longest %.2f ms), %ld sections, %ld unowned leaves over ~5 s\n",
+                enters, contended,
+                (double)wait * 1000.0 / (double)g_guest_cs_freq.QuadPart,
+                (double)mx * 1000.0 / (double)g_guest_cs_freq.QuadPart,
+                g_guest_cs_count, bad);
+        fflush(stderr);
+    }
+    return 0;
+}
+
+static BOOL CALLBACK guest_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    const char *e = getenv("XBOXRECOMP_GUEST_CS");
+    (void)once; (void)param; (void)ctx;
+    g_guest_cs_on = !(e && e[0] == '0');
+    InitializeCriticalSectionAndSpinCount(&g_guest_cs_overflow, 4000);
+    QueryPerformanceFrequency(&g_guest_cs_freq);
+    fprintf(stderr, "[GUESTCS] guest critical sections %s\n",
+            g_guest_cs_on ? "ON" : "OFF, no-ops (XBOXRECOMP_GUEST_CS=0)");
+    fflush(stderr);
+    if (g_guest_cs_on)
+        CloseHandle(CreateThread(NULL, 0, guest_cs_report_thread, NULL, 0, NULL));
+    return TRUE;
+}
+
+/* The native shadow of a guest section, made on first use; NULL when off. */
+static CRITICAL_SECTION *guest_cs_shadow_of(void *key)
+{
+    CRITICAL_SECTION *found = NULL;
+    uint32_t h, i;
+
+    InitOnceExecuteOnce(&g_guest_cs_once, guest_cs_init, NULL, NULL);
+    if (!g_guest_cs_on || !key)
+        return NULL;
+    h = (uint32_t)(((uintptr_t)key >> 2) * 2654435761u) & (GUEST_CS_SLOTS - 1);
+
+    AcquireSRWLockShared(&g_guest_cs_table);
+    for (i = 0; i < GUEST_CS_SLOTS; i++) {
+        guest_cs_shadow *s = &g_guest_cs[(h + i) & (GUEST_CS_SLOTS - 1)];
+        if (s->key == key) { found = &s->cs; break; }
+        if (!s->key) break;
+    }
+    ReleaseSRWLockShared(&g_guest_cs_table);
+    if (found)
+        return found;
+
+    /* Not there: look again under the exclusive lock (another thread may
+     * have just added it), then add it. */
+    AcquireSRWLockExclusive(&g_guest_cs_table);
+    for (i = 0; i < GUEST_CS_SLOTS; i++) {
+        guest_cs_shadow *s = &g_guest_cs[(h + i) & (GUEST_CS_SLOTS - 1)];
+        if (s->key == key) { found = &s->cs; break; }
+        if (!s->key) {
+            if (g_guest_cs_count >= GUEST_CS_SLOTS / 4 * 3)
+                break;
+            InitializeCriticalSectionAndSpinCount(&s->cs, 4000);
+            s->key = key;
+            g_guest_cs_count++;
+            found = &s->cs;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_guest_cs_table);
+    if (!found) {
+        static volatile LONG warned;
+        if (!InterlockedExchange(&warned, 1)) {
+            fprintf(stderr, "[GUESTCS] WARNING: shadow table full (%ld sections); "
+                    "0x%08X and any later section share one lock\n",
+                    g_guest_cs_count, guest_cs_va(key));
+            fflush(stderr);
+        }
+        found = &g_guest_cs_overflow;
+    }
+    return found;
+}
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
-    (void)CriticalSection;
-    /* No-op: single-threaded execution, no contention */
+    CRITICAL_SECTION *cs = guest_cs_shadow_of(CriticalSection);
+    LARGE_INTEGER t0, t1;
+    LONG64 d, cur;
+    int warned = 0;
+
+    if (!cs)
+        return;
+    InterlockedIncrement(&g_guest_cs_enters);
+    if (TryEnterCriticalSection(cs))
+        return;
+    QueryPerformanceCounter(&t0);
+    /* Polled rather than EnterCriticalSection so a probable deadlock names
+     * itself after 2 s. Short waits yield; longer ones sleep 1 ms (the
+     * timer resolution is 1 ms, see kernel_thunks.c). */
+    for (;;) {
+        if (TryEnterCriticalSection(cs))
+            break;
+        QueryPerformanceCounter(&t1);
+        d = t1.QuadPart - t0.QuadPart;
+        if (!warned && d > 2 * g_guest_cs_freq.QuadPart) {
+            warned = 1;
+            fprintf(stderr, "[GUESTCS] WARNING: thread %lu waiting > 2 s for guest "
+                    "section 0x%08X, held by thread %lu (recursion %ld)\n",
+                    GetCurrentThreadId(), guest_cs_va(CriticalSection),
+                    (unsigned long)(uintptr_t)cs->OwningThread, cs->RecursionCount);
+            fflush(stderr);
+        }
+        if (d < g_guest_cs_freq.QuadPart / 500)
+            SwitchToThread();
+        else
+            Sleep(1);
+    }
+    QueryPerformanceCounter(&t1);
+    d = t1.QuadPart - t0.QuadPart;
+    InterlockedIncrement(&g_guest_cs_contended);
+    InterlockedAdd64(&g_guest_cs_wait_ticks, d);
+    while (d > (cur = g_guest_cs_max_wait) &&
+           InterlockedCompareExchange64(&g_guest_cs_max_wait, d, cur) != cur)
+        ;
 }
 
 VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
-    (void)CriticalSection;
-    /* No-op: single-threaded execution */
+    CRITICAL_SECTION *cs = guest_cs_shadow_of(CriticalSection);
+
+    if (!cs)
+        return;
+    /* Leaving a native section this thread does not hold would break it for
+     * every thread, so a guest leave without a matching enter is counted
+     * and skipped. */
+    if ((DWORD)(uintptr_t)cs->OwningThread != GetCurrentThreadId()) {
+        InterlockedIncrement(&g_guest_cs_bad_leaves);
+        if (InterlockedIncrement(&g_guest_cs_bad_total) <= 5) {
+            fprintf(stderr, "[GUESTCS] thread %lu left guest section 0x%08X "
+                    "without holding it (held by thread %lu); skipped\n",
+                    GetCurrentThreadId(), guest_cs_va(CriticalSection),
+                    (unsigned long)(uintptr_t)cs->OwningThread);
+            fflush(stderr);
+        }
+        return;
+    }
+    LeaveCriticalSection(cs);
 }
 
 VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
-    (void)CriticalSection;
-    /* No-op: single-threaded execution */
+    /* Makes the shadow now; one already there (the same address initialised
+     * again) is kept as it is. */
+    (void)guest_cs_shadow_of(CriticalSection);
 }
 
 /* ============================================================================
