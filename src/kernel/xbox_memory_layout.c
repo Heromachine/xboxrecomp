@@ -88,6 +88,31 @@ static void *g_nv2a_memory = NULL;
 #define XBOX_APU_SIZE  0x00030000u
 static void *g_mcpx_memory = NULL;
 static HANDLE g_nv2a_ack_thread = NULL;
+
+/* True when nothing in the process holds any of [native, native + size). */
+static int range_free(uintptr_t native, size_t size)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t at = native, end = native + size;
+    while (at < end) {
+        if (!VirtualQuery((LPCVOID)at, &mbi, sizeof(mbi)) || mbi.State != MEM_FREE)
+            return 0;
+        at = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+/* The windows MemoryLayoutInit maps at fixed guest addresses once the base view
+ * is placed: they move with the base, and the guest faults the first time it
+ * touches one that could not be mapped. The write-combined alias is the one
+ * that bit: Breakdown's movie decoder writes every frame through it. */
+static int fixed_windows_free(ptrdiff_t offset)
+{
+    return range_free(XBOX_CONTIG_BASE + offset, XBOX_CONTIG_SIZE) &&
+           range_free(XBOX_CONTIG_WC_BASE + offset, XBOX_CONTIG_SIZE) &&
+           range_free(XBOX_NV2A_BASE + offset, XBOX_NV2A_SIZE) &&
+           range_free(XBOX_MCPX_BASE + offset, XBOX_MCPX_SIZE);
+}
 static volatile LONG g_nv2a_ack_stop = 0;
 static HANDLE g_tick_thread = NULL;
 static volatile LONG g_tick_stop = 0;
@@ -525,6 +550,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * Try the original Xbox base address first. If that fails (common on
      * Windows 11 where low addresses are often reserved), try page-aligned
      * addresses upward until we find a free region.
+     *
+     * A base only counts if the fixed windows mapped further down are free
+     * at its offset too (fixed_windows_free). Under Wine 11.20 the Windows
+     * launcher's process holds the low candidates, 0x10000000 maps, and the
+     * write-combined alias then lands on 0x100000000, which is taken: the
+     * game ran until its first movie frame and faulted there. The later
+     * candidates are only reached where every earlier one is unusable, so a
+     * machine that worked before picks the same base. If none passes, the
+     * first base that mapped is used anyway, as it always was.
      */
     {
         static const uintptr_t try_bases[] = {
@@ -533,21 +567,37 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             0x01000000,             /* 16 MB */
             0x02000000,             /* 32 MB */
             0x10000000,             /* 256 MB */
-            0,                      /* sentinel - let OS choose */
+            0x20000000,             /* 512 MB */
+            0x40000000,             /* 1 GB */
+            0,                      /* end of the list (the OS is never left to choose) */
         };
+        uintptr_t first_mapped = 0;
 
-        for (int i = 0; try_bases[i] != 0 || i == 0; i++) {
-            LPVOID hint = try_bases[i] ? (LPVOID)try_bases[i] : NULL;
-            g_memory_base = MapViewOfFileEx(
-                g_mapping_handle,
-                FILE_MAP_ALL_ACCESS,
-                0, 0,           /* offset into mapping */
-                g_memory_size,  /* size */
-                hint            /* desired base address */
-            );
-            if (g_memory_base) {
-                if (try_bases[i] != 0 && (uintptr_t)g_memory_base != try_bases[i]) {
+        for (int pass = 0; pass < 2 && !g_memory_base; pass++) {
+            for (int i = 0; try_bases[i] != 0; i++) {
+                if (pass == 1 && try_bases[i] != first_mapped)
+                    continue;
+                g_memory_base = MapViewOfFileEx(
+                    g_mapping_handle,
+                    FILE_MAP_ALL_ACCESS,
+                    0, 0,           /* offset into mapping */
+                    g_memory_size,  /* size */
+                    (LPVOID)try_bases[i]
+                );
+                if (!g_memory_base)
+                    continue;
+                if ((uintptr_t)g_memory_base != try_bases[i]) {
                     /* OS gave us a different address, retry */
+                    UnmapViewOfFile(g_memory_base);
+                    g_memory_base = NULL;
+                    continue;
+                }
+                if (pass == 0 && !fixed_windows_free((ptrdiff_t)(try_bases[i] - XBOX_MAP_START))) {
+                    fprintf(stderr, "xbox_MemoryLayoutInit: 0x%08llX maps, but a fixed window "
+                            "at that offset is taken; trying the next base\n",
+                            (unsigned long long)try_bases[i]);
+                    if (!first_mapped)
+                        first_mapped = try_bases[i];
                     UnmapViewOfFile(g_memory_base);
                     g_memory_base = NULL;
                     continue;
