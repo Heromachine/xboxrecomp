@@ -19,7 +19,7 @@
 
 /* ── Settings ─────────────────────────────────────────────────────── */
 
-typedef enum { MOD_TOGGLE, MOD_LINEAR, MOD_DOUBLING } ModKind;
+typedef enum { MOD_TOGGLE, MOD_LINEAR, MOD_DOUBLING, MOD_CHOICE } ModKind;
 
 typedef struct {
     const char *key;     /* name in mods.ini */
@@ -44,7 +44,11 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "FOV", "FIELD OF VIEW", "HOW WIDE THE VIEW IS, IN DEGREES. THE ORIGINAL IS 65.", MOD_LINEAR, 65, 100, 5 },
     { "WIDESCREEN", "WIDESCREEN", "16 BY 9 PICTURE. APPLIES THE NEXT TIME THE GAME STARTS.", MOD_TOGGLE, 0, 1, 1 },
     { "FAST_PICKUPS", "FAST PICKUPS", "FASTER FOOD, GUNS, AMMO. ENEMIES SPEED UP DURING PICKUPS.", MOD_LINEAR, 100, 400, 25 },
+    { "BUTTON_LAYOUT", "BUTTON LAYOUT", "SWAPS WHICH BUTTONS DO WHAT. MENUS KEEP THEIR BUTTONS.", MOD_CHOICE, 0, 6, 1 },
+    { "GOD_MODE", "GOD MODE", "YOUR HEALTH NEVER DROPS. MEANT FOR TESTING.", MOD_TOGGLE, 0, 1, 1 },
 };
+
+static const char *const k_layout_names[7] = { "ORIGINAL", "TIDY", "SHOOTER", "BRAWLER 3", "TIDY 2", "SHOOTER 2", "BRAWLER 2" };
 
 typedef struct {
     const char *label;
@@ -61,13 +65,14 @@ static const D3D8ModId k_display[] = {
 static const D3D8ModId k_effects[] = {
     D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
 };
-static const D3D8ModId k_gameplay[] = { D3D8_MOD_FAST_PICKUPS };
+static const D3D8ModId k_gameplay[] = { D3D8_MOD_FAST_PICKUPS, D3D8_MOD_BUTTON_LAYOUT, D3D8_MOD_GOD_MODE };
 
 #define MOD_CATEGORY_COUNT 3
+#define MOD_ROWS(a) a, (int)(sizeof(a) / sizeof((a)[0]))
 static const ModCategory k_categories[MOD_CATEGORY_COUNT] = {
-    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW AND TEXTURE QUALITY.", k_display, 6 },
-    { "EFFECTS", "MODS - EFFECTS", "BLOOM AND FOG.", k_effects, 4 },
-    { "GAMEPLAY", "MODS - GAMEPLAY", "CHANGES TO HOW THE GAME PLAYS.", k_gameplay, 1 },
+    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW AND TEXTURE QUALITY.", MOD_ROWS(k_display) },
+    { "EFFECTS", "MODS - EFFECTS", "BLOOM AND FOG.", MOD_ROWS(k_effects) },
+    { "GAMEPLAY", "MODS - GAMEPLAY", "CHANGES TO HOW THE GAME PLAYS.", MOD_ROWS(k_gameplay) },
 };
 
 /* The list's last row is an action, not a category. */
@@ -125,6 +130,8 @@ static BOOL CALLBACK settings_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
     g_values[D3D8_MOD_FOV] = 65;
     g_values[D3D8_MOD_WIDESCREEN] = 0;
     g_values[D3D8_MOD_FAST_PICKUPS] = 100;
+    g_values[D3D8_MOD_BUTTON_LAYOUT] = 0;
+    g_values[D3D8_MOD_GOD_MODE] = 0;
     for (i = 0; i < D3D8_MOD_COUNT; i++)
         g_defaults[i] = clamp_value((D3D8ModId)i, g_values[i]);
 
@@ -247,6 +254,8 @@ static int step_value(D3D8ModId id, int direction)
         v = !old;
     else if (it->kind == MOD_DOUBLING)
         v = direction > 0 ? old * 2 : old / 2;
+    else if (it->kind == MOD_CHOICE)    /* wraps, so A alone reaches every choice */
+        v = old + direction > it->max ? it->min : old + direction < it->min ? it->max : old + direction;
     else
         v = old + direction * it->step;
     v = clamp_value(id, v);
@@ -314,7 +323,7 @@ static D3D8ModsSound category_input(unsigned buttons, const ModCategory *c)
     if (buttons & (D3D8_MODS_LEFT | D3D8_MODS_RIGHT))
         return step_value(id, buttons & D3D8_MODS_RIGHT ? 1 : -1)
                ? D3D8_MODS_SOUND_MOVE : D3D8_MODS_SOUND_NONE;
-    if ((buttons & D3D8_MODS_ACCEPT) && k_items[id].kind == MOD_TOGGLE) {
+    if ((buttons & D3D8_MODS_ACCEPT) && (k_items[id].kind == MOD_TOGGLE || k_items[id].kind == MOD_CHOICE)) {
         step_value(id, 1);
         return D3D8_MODS_SOUND_ACCEPT;
     }
@@ -601,6 +610,9 @@ static void value_text(D3D8ModId id, char *out, size_t n)
         if (v <= 100) snprintf(out, n, "OFF");
         else snprintf(out, n, "%d%%", v);
         break;
+    case D3D8_MOD_BUTTON_LAYOUT:
+        snprintf(out, n, "%s", k_layout_names[v]);
+        break;
     default:
         snprintf(out, n, "%s", v ? "ON" : "OFF");
         break;
@@ -666,7 +678,7 @@ static void build_category(const ModCategory *c, int row)
         row_bar(top, on);
         text(84, mid, it->label, &k_font_row, ink);
         value_text(id, value, sizeof(value));
-        if (it->kind == MOD_TOGGLE) {
+        if (it->kind == MOD_TOGGLE || it->kind == MOD_CHOICE) {
             text(558 - text_width(value, &k_font_row), mid, value, &k_font_row, ink);
         } else {
             float x0 = 368, x1 = 490, knob = x0 + (x1 - x0) * slider_position(id);
