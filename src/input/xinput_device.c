@@ -38,7 +38,8 @@ static DWORD g_packet[XBOX_MAX_CONTROLLERS];
 
 static int g_setup_done;
 static int g_keyboard_pad = 1;          /* XBOXRECOMP_KEYBOARD_PAD=0 turns it off */
-static int g_no_pad;                    /* XBOXRECOMP_NO_PAD=1: ignore host controllers */
+static volatile int g_keyboard_keys = 1; /* xbox_InputSetKeyboardKeys: 0 keeps the port, reads no keys */
+static int g_no_pad;                   /* XBOXRECOMP_NO_PAD=1: ignore host controllers */
 static int g_input_trace;
 static XboxPadScript g_script;          /* XBOXRECOMP_PAD_SCRIPT */
 static LARGE_INTEGER g_t0, g_freq;
@@ -217,7 +218,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (result != ERROR_SUCCESS) {
         if (dwPort != 0 || !port0_virtual())
             return result;
-        if (g_keyboard_pad)
+        if (g_keyboard_pad && g_keyboard_keys)
             read_keyboard(&pad);
     }
 
@@ -273,6 +274,14 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
     xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
     return XInputSetState(dwPort, &xi_vib);
+}
+
+void xbox_InputSetKeyboardKeys(int on)
+{
+    if (g_keyboard_keys != (on != 0)) {
+        g_keyboard_keys = on != 0;
+        fprintf(stderr, "[INPUT] keyboard stand-in keys %s\n", on ? "on" : "off (the title reads the keyboard)");
+    }
 }
 
 BOOL xbox_InputIsConnected(DWORD dwPort)
@@ -404,6 +413,12 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     SDL_GameControllerRumble(c, pVibration->wLeftMotorSpeed,
                              pVibration->wRightMotorSpeed, 1000);
     return ERROR_SUCCESS;
+}
+
+/* No keyboard stand-in on this backend, so nothing to turn off. */
+void xbox_InputSetKeyboardKeys(int on)
+{
+    (void)on;
 }
 
 BOOL xbox_InputIsConnected(DWORD dwPort)

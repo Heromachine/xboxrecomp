@@ -116,6 +116,14 @@ DWORD xbox_InputConnectedMask(void);
  */
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps);
 
+/**
+ * Whether the keyboard stand-in reads keys (on by default). A title with its
+ * own keyboard and mouse handling turns it off so the keys aren't read twice.
+ * Port 0 still counts as connected with no host pad, so the title can merge
+ * its own input into what XInputGetState returns there.
+ */
+void xbox_InputSetKeyboardKeys(int on);
+
 #ifdef __cplusplus
 }
 #endif

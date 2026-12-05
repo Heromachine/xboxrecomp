@@ -49,6 +49,10 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "FAST_PICKUPS", "FAST PICKUPS", "FASTER FOOD, GUNS, AMMO. ENEMIES SPEED UP DURING PICKUPS.", MOD_LINEAR, 100, 400, 25 },
     { "BUTTON_LAYOUT", "BUTTON LAYOUT", "SWAPS WHICH BUTTONS DO WHAT. MENUS KEEP THEIR BUTTONS.", MOD_CHOICE, 0, 6, 1 },
     { "GOD_MODE", "GOD MODE", "YOUR HEALTH NEVER DROPS. MEANT FOR TESTING.", MOD_TOGGLE, 0, 1, 1 },
+    { "MOUSE_KEYBOARD", "MOUSE AND KEYBOARD", "MOUSE LOOK AND KEYS. CLICK IN THE GAME TO TAKE THE MOUSE.",
+      MOD_TOGGLE, 0, 1, 1 },
+    { "MOUSE_SENSITIVITY", "MOUSE SENSITIVITY", "HOW FAR THE VIEW TURNS FOR A MOUSE MOVE.", MOD_LINEAR, 1, 20, 1 },
+    { "INVERT_MOUSE", "INVERT MOUSE", "PUSHING THE MOUSE FORWARD LOOKS DOWN.", MOD_TOGGLE, 0, 1, 1 },
 };
 
 static const char *const k_layout_names[7] = { "ORIGINAL", "TIDY", "SHOOTER", "BRAWLER 3", "TIDY 2", "SHOOTER 2", "BRAWLER 2" };
@@ -68,7 +72,10 @@ static const D3D8ModId k_display[] = {
 static const D3D8ModId k_effects[] = {
     D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
 };
-static const D3D8ModId k_gameplay[] = { D3D8_MOD_FAST_PICKUPS, D3D8_MOD_BUTTON_LAYOUT, D3D8_MOD_GOD_MODE };
+static const D3D8ModId k_gameplay[] = {
+    D3D8_MOD_FAST_PICKUPS, D3D8_MOD_BUTTON_LAYOUT, D3D8_MOD_GOD_MODE,
+    D3D8_MOD_MOUSE_KEYBOARD, D3D8_MOD_MOUSE_SENSITIVITY, D3D8_MOD_INVERT_MOUSE,
+};
 
 #define MOD_CATEGORY_COUNT 3
 #define MOD_ROWS(a) a, (int)(sizeof(a) / sizeof((a)[0]))
@@ -135,6 +142,10 @@ static BOOL CALLBACK settings_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
     g_values[D3D8_MOD_FAST_PICKUPS] = 100;
     g_values[D3D8_MOD_BUTTON_LAYOUT] = 0;
     g_values[D3D8_MOD_GOD_MODE] = 0;
+    /* On by default: it replaces the keyboard stand-in, which was always on. */
+    g_values[D3D8_MOD_MOUSE_KEYBOARD] = 1;
+    g_values[D3D8_MOD_MOUSE_SENSITIVITY] = 10;
+    g_values[D3D8_MOD_INVERT_MOUSE] = 0;
     for (i = 0; i < D3D8_MOD_COUNT; i++)
         g_defaults[i] = clamp_value((D3D8ModId)i, g_values[i]);
 
@@ -607,6 +618,7 @@ static void value_text(D3D8ModId id, char *out, size_t n)
         snprintf(out, n, "%dX", v);
         break;
     case D3D8_MOD_FOV:
+    case D3D8_MOD_MOUSE_SENSITIVITY:
         snprintf(out, n, "%d", v);
         break;
     case D3D8_MOD_FAST_PICKUPS:

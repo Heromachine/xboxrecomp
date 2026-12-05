@@ -153,7 +153,10 @@ XBOX_ANALOG_BUTTON_THRESHOLD  30   // Recommended press threshold
 
 With no controller on port 0, the keyboard acts as one while one of the
 game's windows has focus. `XBOXRECOMP_KEYBOARD_PAD=0` turns it off. A real
-controller on port 0 always takes over.
+controller on port 0 always takes over. A title with its own keyboard and
+mouse scheme calls `xbox_InputSetKeyboardKeys(0)`: the stand-in stops reading
+keys, but port 0 still counts as connected, so the title can merge its own
+input into what it reads there (Breakdown's `src/mouse_keyboard.c`).
 
 | Pad | Key |
 |-----|-----|

@@ -31,6 +31,9 @@ typedef enum {
     D3D8_MOD_FAST_PICKUPS,     /* percent of normal speed; 100 is off; only a title that hooks it reacts */
     D3D8_MOD_BUTTON_LAYOUT,    /* 0 is the original; the title applies it to pad reads */
     D3D8_MOD_GOD_MODE,         /* the player's health never drops; only a title that hooks it reacts */
+    D3D8_MOD_MOUSE_KEYBOARD,   /* the title's own keyboard and mouse scheme; only a title that hooks it reacts */
+    D3D8_MOD_MOUSE_SENSITIVITY,/* 1-20, 10 is the middle */
+    D3D8_MOD_INVERT_MOUSE,     /* mouse forward looks down */
     D3D8_MOD_COUNT
 } D3D8ModId;
 
