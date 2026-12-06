@@ -16,6 +16,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <math.h>
+
+/* The title-menu look letters with unmodified Liberation fonts (fonts/OFL.txt),
+ * rasterised here at the screen's size by stb_truetype (public domain, the copy
+ * Dear ImGui 1.91.8 ships). */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "third_party/imstb_truetype.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+extern const unsigned char k_font_liberationserif_bold[];
+extern const unsigned int k_font_liberationserif_bold_size;
+extern const unsigned char k_font_liberationsans_regular[];
+extern const unsigned int k_font_liberationsans_regular_size;
 
 /* ── Settings ─────────────────────────────────────────────────────── */
 
@@ -53,9 +75,11 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
       MOD_TOGGLE, 0, 1, 1 },
     { "MOUSE_SENSITIVITY", "MOUSE SENSITIVITY", "HOW FAR THE VIEW TURNS FOR A MOUSE MOVE.", MOD_LINEAR, 1, 20, 1 },
     { "INVERT_MOUSE", "INVERT MOUSE", "PUSHING THE MOUSE FORWARD LOOKS DOWN.", MOD_TOGGLE, 0, 1, 1 },
+    { "SHADOW_QUALITY", "SHADOW QUALITY", "SHARPER SHADOWS CAST BY CHARACTERS. LOW IS THE ORIGINAL.", MOD_CHOICE, 0, 2, 1 },
 };
 
 static const char *const k_layout_names[7] = { "ORIGINAL", "TIDY", "SHOOTER", "BRAWLER 3", "TIDY 2", "SHOOTER 2", "BRAWLER 2" };
+static const char *const k_shadow_names[3] = { "LOW", "MEDIUM", "HIGH" };
 
 typedef struct {
     const char *label;
@@ -67,7 +91,7 @@ typedef struct {
 
 static const D3D8ModId k_display[] = {
     D3D8_MOD_RESOLUTION, D3D8_MOD_WIDESCREEN, D3D8_MOD_FOV,
-    D3D8_MOD_BRIGHTNESS, D3D8_MOD_MIPMAPS, D3D8_MOD_ANISO,
+    D3D8_MOD_BRIGHTNESS, D3D8_MOD_MIPMAPS, D3D8_MOD_ANISO, D3D8_MOD_SHADOW_QUALITY,
 };
 static const D3D8ModId k_effects[] = {
     D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
@@ -80,7 +104,7 @@ static const D3D8ModId k_gameplay[] = {
 #define MOD_CATEGORY_COUNT 3
 #define MOD_ROWS(a) a, (int)(sizeof(a) / sizeof((a)[0]))
 static const ModCategory k_categories[MOD_CATEGORY_COUNT] = {
-    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW AND TEXTURE QUALITY.", MOD_ROWS(k_display) },
+    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW, TEXTURE AND SHADOW QUALITY.", MOD_ROWS(k_display) },
     { "EFFECTS", "MODS - EFFECTS", "BLOOM AND FOG.", MOD_ROWS(k_effects) },
     { "GAMEPLAY", "MODS - GAMEPLAY", "CHANGES TO HOW THE GAME PLAYS.", MOD_ROWS(k_gameplay) },
 };
@@ -146,6 +170,7 @@ static BOOL CALLBACK settings_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
     g_values[D3D8_MOD_MOUSE_KEYBOARD] = 1;
     g_values[D3D8_MOD_MOUSE_SENSITIVITY] = 10;
     g_values[D3D8_MOD_INVERT_MOUSE] = 0;
+    g_values[D3D8_MOD_SHADOW_QUALITY] = env_int("XBOXRECOMP_SHADOW_QUALITY", 0);
     for (i = 0; i < D3D8_MOD_COUNT; i++)
         g_defaults[i] = clamp_value((D3D8ModId)i, g_values[i]);
 
@@ -244,6 +269,15 @@ void d3d8_mods_list_seen(void)
 void d3d8_mods_set_row_focus(int focused)
 {
     g_row_focus = focused;
+}
+
+/* Breakdown's pause menu: a centred bar under the four rows. */
+static const D3D8ModsRowPlace k_row_place_default = { 263, 0, 0, 328, { 62, 288, 580, 345 }, { 0, 0, 0, 0 }, 0 };
+static const D3D8ModsRowPlace *volatile g_row_place = &k_row_place_default;
+
+void d3d8_mods_set_row_place(const D3D8ModsRowPlace *place)
+{
+    g_row_place = place ? place : &k_row_place_default;
 }
 
 void d3d8_mods_open_page(void)
@@ -415,7 +449,10 @@ static const char k_mods_hlsl[] =
     "    o.p = i.pos; o.col = i.col; o.seg = i.seg; o.rad = i.rad;\n"
     "    return o;\n"
     "}\n"
+    "Texture2D atlas : register(t0);\n"
+    "SamplerState atlas_samp : register(s0);\n"
     "float4 ps_main(VO i) : SV_Target {\n"
+    "    if (i.rad < -1.5) return float4(i.col.rgb, i.col.a * atlas.Sample(atlas_samp, i.seg.xy).r);\n"
     "    if (i.rad < 0.0) return i.col;\n"
     "    float2 pa = i.p - i.seg.xy, ba = i.seg.zw - i.seg.xy;\n"
     "    float len = dot(ba, ba);\n"
@@ -517,6 +554,16 @@ static const ModColor k_text_on = RGB8(240, 235, 230);
 static const ModColor k_text_about = RGB8(150, 150, 150);
 static const ModColor k_track = RGB8(45, 45, 45);
 
+static void push_vertex(float x, float y, ModColor c, float a,
+                        float ax, float ay, float bx, float by, float radius)
+{
+    ModVertex *v = &g_verts[g_nverts++];
+    v->x = x; v->y = y;
+    v->r = c.r; v->g = c.g; v->b = c.b; v->a = a;
+    v->ax = ax; v->ay = ay; v->bx = bx; v->by = by;
+    v->radius = radius;
+}
+
 static void push_quad(float x0, float y0, float x1, float y1, ModColor c,
                       float ax, float ay, float bx, float by, float radius)
 {
@@ -524,19 +571,34 @@ static void push_quad(float x0, float y0, float x1, float y1, ModColor c,
     int i;
     if (g_nverts + 6 > MOD_MAX_VERTS)
         return;
-    for (i = 0; i < 6; i++) {
-        ModVertex *v = &g_verts[g_nverts++];
-        v->x = corners[i] & 1 ? x1 : x0;
-        v->y = corners[i] & 2 ? y1 : y0;
-        v->r = c.r; v->g = c.g; v->b = c.b; v->a = 1.0f;
-        v->ax = ax; v->ay = ay; v->bx = bx; v->by = by;
-        v->radius = radius;
-    }
+    for (i = 0; i < 6; i++)
+        push_vertex(corners[i] & 1 ? x1 : x0, corners[i] & 2 ? y1 : y0, c, 1.0f, ax, ay, bx, by, radius);
 }
 
 static void rect(float x0, float y0, float x1, float y1, ModColor c)
 {
     push_quad(x0, y0, x1, y1, c, 0, 0, 0, 0, -1.0f);
+}
+
+/* Left edge one colour, right edge another. */
+static void rect_across(float x0, float y0, float x1, float y1, ModColor l, ModColor r)
+{
+    static const unsigned char corners[6] = { 0, 1, 2, 2, 1, 3 };
+    int i;
+    if (g_nverts + 6 > MOD_MAX_VERTS)
+        return;
+    for (i = 0; i < 6; i++)
+        push_vertex(corners[i] & 1 ? x1 : x0, corners[i] & 2 ? y1 : y0, corners[i] & 1 ? r : l, 1.0f,
+                    0, 0, 0, 0, -1.0f);
+}
+
+static void triangle(float ax, float ay, float bx, float by, float cx, float cy, ModColor c)
+{
+    if (g_nverts + 3 > MOD_MAX_VERTS)
+        return;
+    push_vertex(ax, ay, c, 1.0f, 0, 0, 0, 0, -1.0f);
+    push_vertex(bx, by, c, 1.0f, 0, 0, 0, 0, -1.0f);
+    push_vertex(cx, cy, c, 1.0f, 0, 0, 0, 0, -1.0f);
 }
 
 static void stroke(float ax, float ay, float bx, float by, float radius, ModColor c)
@@ -547,40 +609,251 @@ static void stroke(float ax, float ay, float bx, float by, float radius, ModColo
               c, ax, ay, bx, by, radius);
 }
 
-typedef struct { float sx, sy, gap, radius; } ModFont;
+/* A hexagon standing on a point, as beside the title menu's rows. */
+static void hexagon(float cx, float cy, float r, ModColor fill, ModColor edge)
+{
+    float x[6], y[6];
+    int i;
+    for (i = 0; i < 6; i++) {
+        float t = (90.0f - 60.0f * i) * 3.14159265f / 180.0f;
+        x[i] = cx + r * cosf(t);
+        y[i] = cy - r * sinf(t);
+    }
+    for (i = 1; i < 5; i++)
+        triangle(x[0], y[0], x[i], y[i], x[i + 1], y[i + 1], fill);
+    for (i = 0; i < 6; i++)
+        stroke(x[i], y[i], x[(i + 1) % 6], y[(i + 1) % 6], 0.9f, edge);
+}
 
-static const ModFont k_font_row = { 2.5f, 1.85f, 3.5f, 0.95f };
-static const ModFont k_font_about = { 1.55f, 1.3f, 2.3f, 0.65f };
+/* ── Lettering ──
+ *
+ * Two kinds. Stroked: a few line segments a glyph, drawn round-capped by the
+ * shader, squared and wide like the pause menu's lettering, and needing no
+ * font. Faces: glyphs from the Liberation fonts, baked into one atlas at the
+ * screen's own size the first time the page shows, for the title menu's
+ * look. A face falls back to strokes if its atlas can't be made. */
+
+enum { MOD_SET_ROW, MOD_SET_VALUE, MOD_SET_ABOUT, MOD_SET_COUNT };
+
+typedef struct {
+    float sx, sy, gap, radius;  /* stroked: cell and pen */
+    int set;                    /* a face's glyph set, or below zero for strokes */
+    float track, word;          /* face: extra space after each letter, and after a space */
+} ModFont;
+
+#define MOD_STROKED -1, 0.0f, 0.0f
+
+typedef struct {
+    float u0, v0, u1, v1;
+    float x0, y0, x1, y1;   /* output pixels from the pen on the baseline */
+    float adv;              /* output pixels */
+} ModGlyph;
+
+static const struct { int serif; float cap; } k_sets[MOD_SET_COUNT] = {
+    { 1, 12.5f },   /* row labels, as the title's */
+    { 1, 10.0f },   /* values */
+    { 0, 11.0f },   /* the line along the bottom */
+};
+
+#define MOD_ATLAS_W 2048
+#define MOD_ATLAS_H 2048
+static ModGlyph g_glyphs[MOD_SET_COUNT][95];
+static float g_atlas_scale;      /* output pixels per guest pixel it was baked for */
+static int g_atlas_ok;
+static ID3D11ShaderResourceView *g_atlas_srv;
+static ID3D11SamplerState *g_atlas_samp;
+
+static const ModFont k_font_row = { 2.5f, 1.85f, 3.5f, 0.95f, MOD_STROKED };
+static const ModFont k_font_about = { 1.55f, 1.3f, 2.3f, 0.65f, MOD_STROKED };
+static const ModFont k_face_row = { 2.5f, 1.85f, 3.5f, 0.95f, MOD_SET_ROW, 2.6f, 5.0f };
+static const ModFont k_face_value = { 2.2f, 1.6f, 3.0f, 0.85f, MOD_SET_VALUE, 1.4f, 3.0f };
+static const ModFont k_face_about = { 1.55f, 1.3f, 2.3f, 0.65f, MOD_SET_ABOUT, 0.7f, 1.0f };
+
+static int atlas_bake(float scale)
+{
+    ID3D11Device *dev = d3d8_GetD3D11Device();
+    unsigned char *pixels = calloc(MOD_ATLAS_W, MOD_ATLAS_H);
+    int set, cp, pen_x = 1, pen_y = 1, shelf = 0;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SUBRESOURCE_DATA init;
+    D3D11_SAMPLER_DESC sd;
+    ID3D11Texture2D *tex = NULL;
+    HRESULT hr;
+
+    if (!pixels || !dev) {
+        free(pixels);
+        return 0;
+    }
+    for (set = 0; set < MOD_SET_COUNT; set++) {
+        const unsigned char *data = k_sets[set].serif ? k_font_liberationserif_bold : k_font_liberationsans_regular;
+        stbtt_fontinfo info;
+        int hx0, hy0, hx1, hy1;
+        float px;
+        if (!stbtt_InitFont(&info, data, stbtt_GetFontOffsetForIndex(data, 0))) {
+            free(pixels);
+            return 0;
+        }
+        stbtt_GetCodepointBox(&info, 'H', &hx0, &hy0, &hx1, &hy1);
+        px = k_sets[set].cap * scale / (float)(hy1 > 0 ? hy1 : 1);   /* font units -> output pixels */
+        for (cp = 32; cp < 127; cp++) {
+            ModGlyph *g = &g_glyphs[set][cp - 32];
+            int adv, lsb, x0, y0, x1, y1, w, h;
+            stbtt_GetCodepointHMetrics(&info, cp, &adv, &lsb);
+            stbtt_GetCodepointBitmapBox(&info, cp, px, px, &x0, &y0, &x1, &y1);
+            w = x1 - x0;
+            h = y1 - y0;
+            memset(g, 0, sizeof(*g));
+            g->adv = adv * px;
+            if (w <= 0 || h <= 0)
+                continue;
+            if (pen_x + w + 1 > MOD_ATLAS_W) {
+                pen_x = 1;
+                pen_y += shelf + 1;
+                shelf = 0;
+            }
+            if (pen_y + h + 1 > MOD_ATLAS_H) {
+                free(pixels);
+                return 0;
+            }
+            stbtt_MakeCodepointBitmap(&info, pixels + pen_y * MOD_ATLAS_W + pen_x, w, h, MOD_ATLAS_W, px, px, cp);
+            g->u0 = (float)pen_x / MOD_ATLAS_W;
+            g->v0 = (float)pen_y / MOD_ATLAS_H;
+            g->u1 = (float)(pen_x + w) / MOD_ATLAS_W;
+            g->v1 = (float)(pen_y + h) / MOD_ATLAS_H;
+            g->x0 = (float)x0;
+            g->y0 = (float)y0;
+            g->x1 = (float)x1;
+            g->y1 = (float)y1;
+            pen_x += w + 1;
+            if (h > shelf)
+                shelf = h;
+        }
+    }
+
+    memset(&td, 0, sizeof(td));
+    td.Width = MOD_ATLAS_W;
+    td.Height = MOD_ATLAS_H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    init.pSysMem = pixels;
+    init.SysMemPitch = MOD_ATLAS_W;
+    init.SysMemSlicePitch = 0;
+    hr = ID3D11Device_CreateTexture2D(dev, &td, &init, &tex);
+    free(pixels);
+    if (FAILED(hr))
+        return 0;
+    if (g_atlas_srv) {
+        ID3D11ShaderResourceView_Release(g_atlas_srv);
+        g_atlas_srv = NULL;
+    }
+    hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &g_atlas_srv);
+    ID3D11Texture2D_Release(tex);
+    if (FAILED(hr))
+        return 0;
+    if (!g_atlas_samp) {
+        memset(&sd, 0, sizeof(sd));
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(ID3D11Device_CreateSamplerState(dev, &sd, &g_atlas_samp)))
+            return 0;
+    }
+    fprintf(stderr, "[MODS] lettering baked at %.2f pixels a guest pixel (shelf ends at row %d of %d)\n",
+            scale, pen_y + shelf, MOD_ATLAS_H);
+    return 1;
+}
+
+static void atlas_ensure(float scale)
+{
+    static int tries;
+    if (g_atlas_ok && fabsf(scale - g_atlas_scale) < 0.01f)
+        return;
+    if (tries >= 3)     /* the strokes stand in */
+        return;
+    tries++;
+    g_atlas_ok = atlas_bake(scale);
+    if (g_atlas_ok)
+        g_atlas_scale = scale;
+    else
+        fprintf(stderr, "[MODS] lettering could not be baked; strokes stand in\n");
+}
+
+static int uses_face(const ModFont *f)
+{
+    return f->set >= 0 && g_atlas_ok;
+}
 
 static float text_width(const char *s, const ModFont *f)
 {
+    float w = 0.0f;
     size_t n = strlen(s);
-    return n ? n * (4.0f * f->sx + f->gap) - f->gap : 0.0f;
+    if (!uses_face(f))
+        return n ? n * (4.0f * f->sx + f->gap) - f->gap : 0.0f;
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        const ModGlyph *g = &g_glyphs[f->set][(ch >= 32 && ch < 127 ? ch : '?') - 32];
+        w += g->adv / g_atlas_scale + f->track + (ch == ' ' ? f->word : 0.0f);
+    }
+    return n ? w - f->track : 0.0f;
+}
+
+static void glyph_quad(float x0, float y0, float x1, float y1, const ModGlyph *g, ModColor c)
+{
+    static const unsigned char corners[6] = { 0, 1, 2, 2, 1, 3 };
+    int i;
+    if (g_nverts + 6 > MOD_MAX_VERTS)
+        return;
+    for (i = 0; i < 6; i++) {
+        int right = corners[i] & 1, low = corners[i] & 2;
+        push_vertex(right ? x1 : x0, low ? y1 : y0, c, 1.0f,
+                    right ? g->u1 : g->u0, low ? g->v1 : g->v0, 0, 0, -2.0f);
+    }
 }
 
 /* y is the vertical middle of the capitals. */
 static void text(float x, float y, const char *s, const ModFont *f, ModColor c)
 {
-    float top = y - 3.0f * f->sy;
-    for (; *s; s++, x += 4.0f * f->sx + f->gap) {
-        const char *p = glyph_strokes(*s);
-        int pen = 0;
-        float lx = 0, ly = 0;
-        while (*p) {
-            float px, py;
-            if (*p == ';') {
-                pen = 0;
-                p++;
-                continue;
+    if (uses_face(f)) {
+        float k = g_atlas_scale;
+        /* On whole output pixels, so the glyphs stay as sharp as they were baked. */
+        float pen = floorf(x * k + 0.5f);
+        float base = floorf((y + k_sets[f->set].cap * 0.5f) * k + 0.5f);
+        for (; *s; s++) {
+            unsigned char ch = (unsigned char)*s;
+            const ModGlyph *g = &g_glyphs[f->set][(ch >= 32 && ch < 127 ? ch : '?') - 32];
+            float at = floorf(pen + 0.5f);
+            if (g->x1 > g->x0)
+                glyph_quad((at + g->x0) / k, (base + g->y0) / k, (at + g->x1) / k, (base + g->y1) / k, g, c);
+            pen += g->adv + (f->track + (ch == ' ' ? f->word : 0.0f)) * k;
+        }
+        return;
+    }
+    {
+        float top = y - 3.0f * f->sy;
+        for (; *s; s++, x += 4.0f * f->sx + f->gap) {
+            const char *p = glyph_strokes(*s);
+            int pen = 0;
+            float lx = 0, ly = 0;
+            while (*p) {
+                float px, py;
+                if (*p == ';') {
+                    pen = 0;
+                    p++;
+                    continue;
+                }
+                px = x + (p[0] - '0') * f->sx;
+                py = top + (p[1] - '0') * f->sy;
+                if (pen)
+                    stroke(lx, ly, px, py, f->radius, c);
+                lx = px;
+                ly = py;
+                pen = 1;
+                p += 2;
             }
-            px = x + (p[0] - '0') * f->sx;
-            py = top + (p[1] - '0') * f->sy;
-            if (pen)
-                stroke(lx, ly, px, py, f->radius, c);
-            lx = px;
-            ly = py;
-            pen = 1;
-            p += 2;
         }
     }
 }
@@ -588,6 +861,33 @@ static void text(float x, float y, const char *s, const ModFont *f, ModColor c)
 static void text_centered(float y, const char *s, const ModFont *f, ModColor c)
 {
     text(321.0f - text_width(s, f) * 0.5f, y, s, f, c);
+}
+
+static void text_right(float x, float y, const char *s, const ModFont *f, ModColor c)
+{
+    text(x - text_width(s, f), y, s, f, c);
+}
+
+/* The page's lines are in capitals for the strokes; a face writes them as
+ * sentences, the way the title's own lines are. */
+static void sentence_case(const char *in, char *out, size_t n)
+{
+    int start = 1;
+    size_t i;
+    for (i = 0; in[i] && i + 1 < n; i++) {
+        char ch = in[i];
+        if (ch >= 'A' && ch <= 'Z') {
+            out[i] = start ? ch : (char)(ch - 'A' + 'a');
+            start = 0;
+        } else {
+            out[i] = ch;
+            if (ch == '.' || ch == '!' || ch == '?')
+                start = 1;
+            else if (ch != ' ')
+                start = 0;
+        }
+    }
+    out[i] = 0;
 }
 
 /* The title's rows: 28 apart, the fill inside a one-pixel-plus edge. */
@@ -627,6 +927,9 @@ static void value_text(D3D8ModId id, char *out, size_t n)
         break;
     case D3D8_MOD_BUTTON_LAYOUT:
         snprintf(out, n, "%s", k_layout_names[v]);
+        break;
+    case D3D8_MOD_SHADOW_QUALITY:
+        snprintf(out, n, "%s", k_shadow_names[v]);
         break;
     default:
         snprintf(out, n, "%s", v ? "ON" : "OFF");
@@ -706,10 +1009,143 @@ static void build_category(const ModCategory *c, int row)
     text_centered(403, k_items[c->items[row]].about, &k_font_about, k_text_about);
 }
 
+/* ── The title menu's look (style 1) ──
+ * Matched to Breakdown's own Options pages on the title screen: dark serif
+ * capitals right-aligned on a metallic band, a hexagon beside each row, the
+ * values in the dark to the right, the focused row on a red-to-grey bar with
+ * light lettering, the header in red, and a plain line along the bottom on
+ * black. Colours read from frame dumps of those pages. */
+static const ModColor k_t_ink = RGB8(16, 16, 16);
+static const ModColor k_t_ink_on = RGB8(170, 168, 168);
+static const ModColor k_t_value = RGB8(120, 118, 118);
+static const ModColor k_t_value_on = RGB8(235, 230, 225);
+static const ModColor k_t_red = RGB8(228, 58, 34);
+static const ModColor k_t_default = RGB8(128, 24, 14);
+static const ModColor k_t_about = RGB8(196, 196, 196);
+static const ModColor k_t_black = RGB8(2, 2, 2);
+static const ModColor k_t_band_l = RGB8(24, 24, 24);
+static const ModColor k_t_band_r = RGB8(116, 116, 116);
+static const ModColor k_t_dark = RGB8(13, 10, 9);
+static const ModColor k_t_tab = RGB8(26, 12, 8);
+static const ModColor k_t_bar_l = RGB8(40, 14, 6);
+static const ModColor k_t_bar_m = RGB8(70, 60, 56);
+static const ModColor k_t_bar_r = RGB8(118, 118, 118);
+static const ModColor k_t_hex = RGB8(46, 46, 46);
+static const ModColor k_t_hex_edge = RGB8(150, 140, 140);
+static const ModColor k_t_hex_on = RGB8(205, 205, 205);
+static const ModColor k_t_hex_on_edge = RGB8(245, 245, 245);
+static const ModColor k_t_track = RGB8(70, 66, 66);
+static const ModColor k_t_tab_hex = RGB8(120, 26, 12);
+static const ModColor k_t_tab_hex_edge = RGB8(200, 70, 40);
+
+#define T_COL 340.0f        /* labels end here */
+#define T_HEX 370.0f        /* the hexagon column */
+#define T_VAL 410.0f        /* values start here */
+#define T_TOP 122.0f        /* the band, over the title's own rows */
+#define T_BOTTOM 358.0f
+
+static float t_mid(int i) { return 183.0f + i * 25.0f; }
+
+static void t_focus_bar(float mid, float x1)
+{
+    float xm = x1 * 0.66f;
+    rect_across(0, mid - 11.5f, xm, mid + 11.5f, k_t_bar_l, k_t_bar_m);
+    rect_across(xm, mid - 11.5f, x1, mid + 11.5f, k_t_bar_m, k_t_bar_r);
+}
+
+static void t_about(const char *caps, const D3D8ModsRowPlace *p)
+{
+    char line[192];
+    rect(p->cover[0], p->cover[1], p->cover[2], p->cover[3], k_t_black);
+    sentence_case(caps, line, sizeof(line));
+    text(p->about_x, p->about_y, line, &k_face_about, k_t_about);
+}
+
+static void t_frame(const char *title)
+{
+    rect_across(0, T_TOP, T_HEX, T_BOTTOM, k_t_band_l, k_t_band_r);
+    rect(T_HEX, T_TOP, 612, T_BOTTOM, k_t_dark);
+    rect(T_HEX - 14, 131, 604, 156, k_t_tab);
+    hexagon(T_HEX - 14, 143.5f, 12.5f, k_t_tab_hex, k_t_tab_hex_edge);
+    text(T_HEX + 8, 143.5f, title, &k_face_row, k_t_red);
+}
+
+static void t_row_mark(int i, float mid, int on, const char *label, ModColor ink)
+{
+    if (on)
+        t_focus_bar(mid, T_HEX);
+    hexagon(T_HEX + ((i & 1) ? 9.0f : 0.0f), mid, 11.0f, on ? k_t_hex_on : k_t_hex,
+            on ? k_t_hex_on_edge : k_t_hex_edge);
+    text_right(T_COL, mid, label, &k_face_row, on ? k_t_ink_on : ink);
+}
+
+static void t_build_list(int row, const D3D8ModsRowPlace *p)
+{
+    int i;
+    if (row >= MOD_LIST_ROWS)
+        row = MOD_LIST_ROWS - 1;
+    t_frame("MODS");
+    for (i = 0; i < MOD_LIST_ROWS; i++) {
+        int at = i == MOD_RESET_ROW ? i + 1 : i;   /* a gap before the reset */
+        t_row_mark(at, t_mid(at), i == row, i == MOD_RESET_ROW ? "SET TO DEFAULTS" : k_categories[i].label,
+                   i == MOD_RESET_ROW ? k_t_default : k_t_ink);
+    }
+    t_about(row == MOD_RESET_ROW ? "RETURNS EVERY MOD TO ITS DEFAULT." : k_categories[row].about, p);
+}
+
+static void t_build_category(const ModCategory *c, int row, const D3D8ModsRowPlace *p)
+{
+    char value[16];
+    int i;
+    if (row >= c->count)
+        row = c->count - 1;
+    t_frame(c->label);
+    for (i = 0; i < c->count; i++) {
+        D3D8ModId id = c->items[i];
+        const ModItem *it = &k_items[id];
+        int on = i == row;
+        float mid = t_mid(i);
+        ModColor ink = on ? k_t_value_on : k_t_value;
+        t_row_mark(i, mid, on, it->label, k_t_ink);
+        value_text(id, value, sizeof(value));
+        if (it->kind == MOD_TOGGLE || it->kind == MOD_CHOICE) {
+            text(T_VAL, mid, value, &k_face_value, ink);
+        } else {
+            float x0 = T_VAL, x1 = 530, knob = x0 + (x1 - x0) * slider_position(id);
+            stroke(x0, mid, x1, mid, 1.2f, k_t_track);
+            stroke(x0, mid, knob, mid, 1.4f, on ? k_t_red : k_t_default);
+            stroke(knob, mid - 5.0f, knob, mid + 5.0f, 1.6f, on ? k_t_red : k_t_default);
+            text_right(598, mid, value, &k_face_value, ink);
+        }
+    }
+    t_about(k_items[c->items[row]].about, p);
+}
+
+static void t_build_row(const D3D8ModsRowPlace *p, int on)
+{
+    float mid = p->top + 12.0f, hx = p->text_right + 36.0f;
+    if (on)
+        t_focus_bar(mid, hx - 16.0f);
+    hexagon(hx, mid, 21.0f, on ? k_t_hex_on : k_t_hex, on ? k_t_hex_on_edge : k_t_hex_edge);
+    text_right(p->text_right, mid, "MODS", &k_face_row, on ? k_t_ink_on : k_t_ink);
+    if (on)
+        t_about("CHANGE GRAPHICS AND GAMEPLAY MODS.", p);
+}
+
 static void build_page(void)
 {
+    const D3D8ModsRowPlace *p = g_row_place;
     int category = g_page_category;
     int row = g_page_row;
+    if (p->style == 1) {
+        if (category < 0)
+            t_build_list(row, p);
+        else
+            t_build_category(&k_categories[category], row, p);
+        return;
+    }
+    if (p->page_cover[2] > p->page_cover[0])
+        rect(p->page_cover[0], p->page_cover[1], p->page_cover[2], p->page_cover[3], k_panel);
     if (category < 0)
         build_list(row);
     else
@@ -718,13 +1154,29 @@ static void build_page(void)
 
 static void build_row(void)
 {
+    const D3D8ModsRowPlace *p = g_row_place;
+    static const char about[] = "CHANGE GRAPHICS AND GAMEPLAY MODS.";
     int on = g_row_focus;
-    row_bar(263, on);
-    text_centered(273.5f, "MODS", &k_font_row, on ? k_text_on : k_text_dim);
+    if (p->style == 1) {
+        t_build_row(p, on);
+        return;
+    }
+    if (p->text_right <= 0) {
+        row_bar(p->top, on);
+        text_centered(p->top + 10.5f, "MODS", &k_font_row, on ? k_text_on : k_text_dim);
+    } else {
+        if (on)
+            rect(0, p->top, p->text_right + 12, p->top + 21, k_row_on);
+        text(p->text_right - text_width("MODS", &k_font_row), p->top + 10.5f, "MODS", &k_font_row,
+             on ? k_text_on : k_text_dim);
+    }
     if (on) {
         /* The title's line for the row it last had stays up; cover it. */
-        rect(62, 288, 580, 345, k_panel);
-        text_centered(328, "CHANGE GRAPHICS AND GAMEPLAY MODS.", &k_font_about, k_text_about);
+        rect(p->cover[0], p->cover[1], p->cover[2], p->cover[3], k_panel);
+        if (p->about_x > 0)
+            text(p->about_x, p->about_y, about, &k_font_about, k_text_about);
+        else
+            text_centered(p->about_y, about, &k_font_about, k_text_about);
     }
 }
 
@@ -740,6 +1192,8 @@ void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned wid
     ID3D11Buffer *old_vb = NULL;
     UINT old_stride = 0, old_offset = 0;
     D3D11_PRIMITIVE_TOPOLOGY old_topology;
+    ID3D11ShaderResourceView *old_srv = NULL;
+    ID3D11SamplerState *old_samp = NULL;
 
     if ((LONGLONG)GetTickCount64() - g_list_seen_ms > MODS_LIST_GRACE_MS) {
         g_page_open = 0;
@@ -748,6 +1202,9 @@ void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned wid
     }
     if (!ctx || !rtv || !draw_init())
         return;
+
+    if (g_row_place->style == 1)
+        atlas_ensure((float)height / 480.0f);
 
     g_nverts = 0;
     if (g_page_open)
@@ -781,7 +1238,17 @@ void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned wid
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(ctx, g_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, g_ps, NULL, 0);
+    ID3D11DeviceContext_PSGetShaderResources(ctx, 0, 1, &old_srv);
+    ID3D11DeviceContext_PSGetSamplers(ctx, 0, 1, &old_samp);
+    if (g_atlas_ok) {
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &g_atlas_srv);
+        ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &g_atlas_samp);
+    }
     ID3D11DeviceContext_Draw(ctx, (UINT)g_nverts, 0);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &old_srv);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &old_samp);
+    if (old_srv) ID3D11ShaderResourceView_Release(old_srv);
+    if (old_samp) ID3D11SamplerState_Release(old_samp);
 
     /* The translator keeps these cached across a flip, so it gets them back.
      * The caller resets the render targets it tracks. */

@@ -3,6 +3,22 @@
 #   POSIX  -> backed by OpenGL 3.3 core via SDL2 + libepoxy (d3d8_gl.c)
 
 if(WIN32)
+    # The Mods menu's lettering: unmodified Liberation fonts (fonts/OFL.txt),
+    # turned into byte arrays at build time.
+    set(XBOX_D3D8_FONT_SRCS)
+    foreach(font LiberationSerif-Bold LiberationSans-Regular)
+        string(REPLACE "-" "_" sym "${font}")
+        string(TOLOWER "${sym}" sym)
+        set(out "${CMAKE_CURRENT_BINARY_DIR}/font_${sym}.c")
+        add_custom_command(OUTPUT "${out}"
+            COMMAND "${CMAKE_COMMAND}" "-DIN=${CMAKE_CURRENT_SOURCE_DIR}/fonts/${font}.ttf"
+                    "-DOUT=${out}" "-DNAME=k_font_${sym}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/fonts/embed.cmake"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fonts/${font}.ttf"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/fonts/embed.cmake"
+            VERBATIM)
+        list(APPEND XBOX_D3D8_FONT_SRCS "${out}")
+    endforeach()
     add_library(xbox_d3d8 STATIC
         d3d8_device.c
         d3d8_resources.c
@@ -11,6 +27,7 @@ if(WIN32)
         d3d8_combiners.c
         d3d8_vsh.c
         d3d8_mods.c
+        ${XBOX_D3D8_FONT_SRCS}
     )
     target_link_libraries(xbox_d3d8 PUBLIC platform d3d11 dxgi dxguid d3dcompiler)
 else()

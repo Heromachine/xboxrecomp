@@ -34,6 +34,8 @@ typedef enum {
     D3D8_MOD_MOUSE_KEYBOARD,   /* the title's own keyboard and mouse scheme; only a title that hooks it reacts */
     D3D8_MOD_MOUSE_SENSITIVITY,/* 1-20, 10 is the middle */
     D3D8_MOD_INVERT_MOUSE,     /* mouse forward looks down */
+    D3D8_MOD_SHADOW_QUALITY,   /* 0 low (the title's own shadow maps), 1 medium, 2 high: shadow maps
+                                * drawn 2x or 4x larger. See SHADOW MAPS in nv2a_pgraph_d3d11.c */
     D3D8_MOD_COUNT
 } D3D8ModId;
 
@@ -73,6 +75,24 @@ int d3d8_mods_wide_view(void);
  * them up. */
 void d3d8_mods_list_seen(void);
 void d3d8_mods_set_row_focus(int focused);
+
+/* Where the Mods row goes, in the guest's 640x480. The default suits a list
+ * centred on full-width bars (Breakdown's pause menu). A list laid out
+ * otherwise passes its own place, a static the engine keeps a pointer to,
+ * from its guest thread while its list is up; NULL goes back to the default. */
+typedef struct {
+    float top;          /* the row's top edge */
+    float text_right;   /* 0: centred text on a full-width bar; else the text ends
+                         * here and the focus bar runs in from the left edge */
+    float about_x;      /* the row's line while it has focus: left edge, 0 centred */
+    float about_y;      /* its vertical middle */
+    float cover[4];     /* x0 y0 x1 y1: the title's own line, covered meanwhile */
+    float page_cover[4];/* x0 y0 x1 y1 also covered while the page is open; zeros: none */
+    int style;          /* 0: the pause menu's look (bars, squared stroked lettering);
+                         * 1: the title menu's (serif capitals on a metallic band beside
+                         * hexagons, a sans line along the bottom) */
+} D3D8ModsRowPlace;
+void d3d8_mods_set_row_place(const D3D8ModsRowPlace *place);
 void d3d8_mods_open_page(void);
 int  d3d8_mods_page_open(void);
 D3D8ModsSound d3d8_mods_input(unsigned buttons);

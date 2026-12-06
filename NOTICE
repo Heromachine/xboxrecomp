@@ -68,6 +68,27 @@ Derived algorithms — credited, independently implemented
   label.
 
 
+SIL Open Font License 1.1 — Liberation fonts
+---------------------------------------------
+
+  src/d3d/fonts/LiberationSerif-Bold.ttf, src/d3d/fonts/LiberationSans-Regular.ttf
+                          Liberation Fonts 2.1, unmodified. Digitized data
+                          (c) 2010 Google Corporation with Reserved Font
+                          Arimo, Tinos and Cousine; (c) 2012 Red Hat, Inc.
+                          with Reserved Font Name Liberation. Licence text in
+                          src/d3d/fonts/OFL.txt. Embedded at build time as
+                          byte arrays for the Mods menu's lettering.
+
+
+Public domain (or MIT) — stb_truetype
+--------------------------------------
+
+  src/d3d/third_party/imstb_truetype.h
+                          stb_truetype 1.26 by Sean Barrett, in the copy Dear
+                          ImGui 1.91.8 ships. Licence terms at the end of the
+                          file.
+
+
 Reference material (no code taken)
 -----------------------------------
 

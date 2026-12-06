@@ -2155,12 +2155,24 @@ static TexCacheEntry *resolve_texture_stage(int stage)
  * And sampling always goes through a copy, since a pass often samples the
  * surface it is drawing into (the frame composite reads a sub-rectangle of
  * the frame).
+ *
+ * SHADOW MAPS can be drawn larger than the rest (D3D8_MOD_SHADOW_QUALITY).
+ * A depth-only pass into a square, power-of-two zeta surface is taken for a
+ * shadow pass, and that surface gets the resolution scale times 2 (medium)
+ * or 4 (high), up to 4096 texels a side. Each surface keeps the scale it was
+ * created at, and everything that addresses its D3D11 texture -- viewport,
+ * scissor, copies, the sampled view -- uses that scale. Should a colour
+ * target ever be paired with one, it goes back to the ordinary scale, since
+ * D3D11 binds only views of equal size. At the low setting (the default) the
+ * extra factor is 1 and nothing differs from before.
  * ══════════════════════════════════════════════════════════════════════ */
 
 #define SURF_MAX 24
 typedef struct {
     int in_use;
     int is_color;
+    int shadow;                  /* a shadow map: see SHADOW MAPS above */
+    UINT scale;                  /* D3D11 texels per guest pixel, as created */
     NV2ASurfDesc d;              /* address; allocated size; pitch/bpp */
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
@@ -2172,6 +2184,27 @@ static Surface g_surf[SURF_MAX];
 static uint32_t g_surf_seq;
 static int g_bound_color = -1, g_bound_zeta = -1;
 static int g_present_surf = -1;   /* frame surface to show at the flip */
+static float g_target_extra = 1.0f;   /* bound target's scale over the resolution scale */
+
+#define SHADOW_MAX_TEXELS 4096u
+
+/* The scale a surface should have now. */
+static UINT surface_wanted_scale(const Surface *s)
+{
+    UINT rs = d3d8_GetResScale(), q, scale;
+    if (!s->shadow)
+        return rs;
+    q = (UINT)d3d8_mods_get(D3D8_MOD_SHADOW_QUALITY);
+    scale = rs << (q > 2 ? 2 : q);    /* low x1, medium x2, high x4 */
+    while (scale > rs && s->d.width * scale > SHADOW_MAX_TEXELS)
+        scale--;
+    return scale;
+}
+
+static UINT surface_scale(const Surface *s)
+{
+    return s->scale ? s->scale : d3d8_GetResScale();
+}
 
 #define SURFVIEW_MAX 16
 typedef struct {
@@ -2210,18 +2243,19 @@ static void surface_release(int idx)
 }
 
 /* Create the D3D11 texture and view for `s`: s->d.width x s->d.height guest
- * pixels, times the resolution scale. s->d stays in guest units throughout;
- * only the D3D11 objects, and the viewports, scissors and copy boxes that
- * address them, are scaled. */
+ * pixels, times the surface's scale (the resolution scale, more for a shadow
+ * map). s->d stays in guest units throughout; only the D3D11 objects, and the
+ * viewports, scissors and copy boxes that address them, are scaled. */
 static int surface_create_objects(Surface *s)
 {
     ID3D11Device *dev = d3d8_GetD3D11Device();
     D3D11_TEXTURE2D_DESC td;
     HRESULT hr;
 
+    s->scale = surface_wanted_scale(s);
     memset(&td, 0, sizeof(td));
-    td.Width = s->d.width * d3d8_GetResScale();
-    td.Height = s->d.height * d3d8_GetResScale();
+    td.Width = s->d.width * s->scale;
+    td.Height = s->d.height * s->scale;
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.SampleDesc.Count = 1;
@@ -2262,9 +2296,41 @@ static int surface_create_objects(Surface *s)
     return 0;
 }
 
-/* The surface for (addr, colour/zeta), created or grown to at least w x h. */
+/* Re-create surface `idx` at the scale it should have now, dropping what was
+ * drawn: only shadow maps change scale, and the title draws them anew each
+ * frame. Returns idx, or -1 when the new texture can't be made. */
+static int surface_rescale(int idx)
+{
+    Surface *s = &g_surf[idx];
+    UINT was = s->scale;
+    int j;
+
+    for (j = 0; j < SURFVIEW_MAX; j++)
+        if (g_surfview[j].in_use && g_surfview[j].surf == idx)
+            surfview_release(&g_surfview[j]);
+    if (s->rtv) ID3D11RenderTargetView_Release(s->rtv);
+    if (s->dsv) ID3D11DepthStencilView_Release(s->dsv);
+    if (s->tex) ID3D11Texture2D_Release(s->tex);
+    s->tex = NULL;
+    s->rtv = NULL;
+    s->dsv = NULL;
+    if (g_bound_color == idx) g_bound_color = -1;   /* its old view was bound */
+    if (g_bound_zeta == idx)  g_bound_zeta = -1;
+    if (surface_create_objects(s) != 0) {
+        surface_release(idx);
+        return -1;
+    }
+    s->write_seq = ++g_surf_seq;
+    fprintf(stderr, "[PGRAPH-D3D11] SURF: %s 0x%08X %ux%u now drawn at %ux (was %ux)\n",
+            s->shadow ? "shadow map" : "surface", s->d.addr, s->d.width, s->d.height, s->scale, was);
+    return idx;
+}
+
+/* The surface for (addr, colour/zeta), created or grown to at least w x h.
+ * shadow_pass: this binding is a shadow pass (see SHADOW MAPS above), which
+ * marks the zeta surface a shadow map for good. */
 static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
-                       uint32_t pitch, uint32_t bpp)
+                       uint32_t pitch, uint32_t bpp, int shadow_pass)
 {
     ID3D11DeviceContext *ctx = d3d8_GetD3D11Context();
     int i, idx = -1, free_idx = -1, lru = -1;
@@ -2288,8 +2354,10 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
         Surface *s = &g_surf[idx];
         s->d.pitch = pitch ? pitch : s->d.pitch;
         s->d.bpp = bpp;
+        if (shadow_pass && !is_color)
+            s->shadow = 1;
         if (s->d.width >= w && s->d.height >= h)
-            return idx;
+            return surface_wanted_scale(s) == s->scale ? idx : surface_rescale(idx);
 
         /* Grow, keeping what was drawn (colour only: D3D11 copies depth
          * only whole-resource). */
@@ -2312,7 +2380,7 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
                 return -1;
             }
             if (old.is_color && old.tex && ctx) {
-                UINT rs = d3d8_GetResScale();
+                UINT rs = surface_scale(&old);
                 D3D11_BOX box = { 0, 0, 0, old.d.width * rs, old.d.height * rs, 1 };
                 ID3D11DeviceContext_CopySubresourceRegion(ctx,
                     (ID3D11Resource *)s->tex, 0, 0, 0, 0,
@@ -2340,6 +2408,7 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
         Surface *s = &g_surf[idx];
         memset(s, 0, sizeof(*s));
         s->is_color = is_color;
+        s->shadow = shadow_pass && !is_color;
         s->d.addr = addr;
         s->d.width = w;
         s->d.height = h;
@@ -2351,8 +2420,8 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
         }
         s->in_use = 1;
         s->write_seq = ++g_surf_seq;
-        fprintf(stderr, "[PGRAPH-D3D11] SURF: new %s surface 0x%08X %ux%u (slot %d)\n",
-                is_color ? "colour" : "zeta", addr, w, h, idx);
+        fprintf(stderr, "[PGRAPH-D3D11] SURF: new %s surface 0x%08X %ux%u (slot %d)%s\n",
+                is_color ? "colour" : "zeta", addr, w, h, idx, s->shadow ? " shadow map" : "");
     }
     return idx;
 }
@@ -2413,10 +2482,12 @@ static int bind_targets(int clearing, uint32_t clear_flags)
 
     if (color_write && cbpp)
         ci = surface_get(g_pg.surf_color_offset, 1, w, h,
-                         g_pg.surf_pitch & 0xFFFF, cbpp);
+                         g_pg.surf_pitch & 0xFFFF, cbpp, 0);
     if (zeta_write && zbpp)
         zi = surface_get(g_pg.surf_zeta_offset, 0, w, h,
-                         (g_pg.surf_pitch >> 16) & 0xFFFF, zbpp);
+                         (g_pg.surf_pitch >> 16) & 0xFFFF, zbpp,
+                         /* depth only, square, a power of two: a shadow pass */
+                         ci < 0 && w == h && w >= 64 && (w & (w - 1)) == 0);
 
     /* D3D11 wants the depth buffer at least as large as the colour target;
      * grow whichever is smaller so the pair matches. */
@@ -2425,8 +2496,15 @@ static int bind_targets(int clearing, uint32_t clear_flags)
          g_surf[ci].d.height != g_surf[zi].d.height)) {
         uint32_t mw = g_surf[ci].d.width > g_surf[zi].d.width ? g_surf[ci].d.width : g_surf[zi].d.width;
         uint32_t mh = g_surf[ci].d.height > g_surf[zi].d.height ? g_surf[ci].d.height : g_surf[zi].d.height;
-        ci = surface_get(g_pg.surf_color_offset, 1, mw, mh, g_surf[ci].d.pitch, cbpp);
-        zi = surface_get(g_pg.surf_zeta_offset, 0, mw, mh, g_surf[zi].d.pitch, zbpp);
+        ci = surface_get(g_pg.surf_color_offset, 1, mw, mh, g_surf[ci].d.pitch, cbpp, 0);
+        zi = surface_get(g_pg.surf_zeta_offset, 0, mw, mh, g_surf[zi].d.pitch, zbpp, 0);
+    }
+    /* ...and both at the same scale: a shadow map drawn with a colour target
+     * after all is a shadow map no more. */
+    if (ci >= 0 && zi >= 0 && g_surf[zi].shadow) {
+        g_surf[zi].shadow = 0;
+        if (g_surf[zi].scale != g_surf[ci].scale)
+            zi = surface_rescale(zi);
     }
 
     if (ci >= 0) {
@@ -2461,13 +2539,17 @@ static int bind_targets(int clearing, uint32_t clear_flags)
         g_bound_zeta = zi;
     }
 
-    vp.TopLeftX = 0.0f;
-    vp.TopLeftY = 0.0f;
-    vp.Width = (float)(w * d3d8_GetResScale());
-    vp.Height = (float)(h * d3d8_GetResScale());
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
-    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    {
+        UINT ts = surface_scale(&g_surf[ci >= 0 ? ci : zi]);
+        g_target_extra = (float)ts / (float)d3d8_GetResScale();
+        vp.TopLeftX = 0.0f;
+        vp.TopLeftY = 0.0f;
+        vp.Width = (float)(w * ts);
+        vp.Height = (float)(h * ts);
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    }
     {
         /* NV2A draws only inside the surface clip rectangle; xemu scissors
          * to it (gl/draw.c). Without it a letterboxed scene spilled into the
@@ -2483,7 +2565,7 @@ static int bind_targets(int clearing, uint32_t clear_flags)
             sr.bottom = (LONG)h;
         }
         {
-            LONG rs = (LONG)d3d8_GetResScale();
+            LONG rs = (LONG)surface_scale(&g_surf[ci >= 0 ? ci : zi]);
             sr.left *= rs; sr.top *= rs; sr.right *= rs; sr.bottom *= rs;
         }
         ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &sr);
@@ -3014,8 +3096,8 @@ static void present_surface(void)
     box.left = 0;
     box.top = 0;
     box.front = 0;
-    box.right = (s->d.width < bw ? s->d.width : bw) * d3d8_GetResScale();
-    box.bottom = (s->d.height < bh ? s->d.height : bh) * d3d8_GetResScale();
+    box.right = (s->d.width < bw ? s->d.width : bw) * surface_scale(s);
+    box.bottom = (s->d.height < bh ? s->d.height : bh) * surface_scale(s);
     box.back = 1;
     shown_w = box.right;
     {
@@ -3209,8 +3291,8 @@ static TexCacheEntry *resolve_surface_texture(int stage)
         memset(&td, 0, sizeof(td));
         /* Scaled like the surface; te.width/height below stay in guest
          * texels, which is what the shaders' texel-space UVs divide by. */
-        td.Width = tw * d3d8_GetResScale();
-        td.Height = th * d3d8_GetResScale();
+        td.Width = tw * surface_scale(s);
+        td.Height = th * surface_scale(s);
         td.MipLevels = 1;
         td.ArraySize = 1;
         td.SampleDesc.Count = 1;
@@ -3239,7 +3321,7 @@ static TexCacheEntry *resolve_surface_texture(int stage)
         v->te.in_use = 1;
         v->te.width = (float)tw;
         v->te.height = (float)th;
-        v->te.res_scale = (float)d3d8_GetResScale();
+        v->te.res_scale = (float)surface_scale(s);
         v->te.normalized = !linear;
         v->te.tex2d = v->tex;
     }
@@ -3252,7 +3334,7 @@ static TexCacheEntry *resolve_surface_texture(int stage)
             if (g_dbg.dumpz && s->d.addr == g_dbg.dumpz && surftrace_on())
                 dump_depth_view(v, s->d.addr);
         } else {
-            UINT rs = d3d8_GetResScale();
+            UINT rs = surface_scale(s);
             D3D11_BOX box = { x * rs, y * rs, 0, (x + tw) * rs, (y + th) * rs, 1 };
             ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)v->tex,
                 0, 0, 0, 0, (ID3D11Resource *)s->tex, 0, &box);
@@ -3475,7 +3557,10 @@ static int bind_pixel_stage(void)
     k.depth_scale = 1.0f / surface_zmax();
     if (st.poly_offset) {
         k.depth_offset = u2f(g_pg.poly_offset_bias);
-        k.depth_factor = u2f(g_pg.poly_offset_factor);
+        /* The slope term reads depth's change per D3D11 pixel; on a shadow
+         * map drawn larger than the resolution scale that is smaller by the
+         * extra factor, and too little bias speckles the shadows. */
+        k.depth_factor = u2f(g_pg.poly_offset_factor) * g_target_extra;
     }
 
     if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)g_psh_cb, 0,
