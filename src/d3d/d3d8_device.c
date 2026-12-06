@@ -313,25 +313,35 @@ static HRESULT d3d11_create_device_and_swap_chain(
      * desktop work area), so the extra pixels reach the screen instead of
      * being stretched back down into a guest-sized window. The top-level
      * window is sized; a launcher that keeps the swap chain in a child
-     * window centres it on WM_SIZE. */
+     * window centres it on WM_SIZE.
+     *
+     * Only an ordinary window: one with a title bar, neither maximised nor
+     * minimised. A borderless window is a host's full screen: sizing it took
+     * Breakdown's launcher out of full screen at Play at every scale above 1,
+     * and players had to press F11 (operator, 2026-12-05). */
     if (d3d8_GetResScale() > 1 && pp->hDeviceWindow) {
         HWND root = GetAncestor(pp->hDeviceWindow, GA_ROOT);
         RECT wa, r = { 0, 0, (LONG)scd.BufferDesc.Width, (LONG)scd.BufferDesc.Height };
         LONG style = GetWindowLongA(root, GWL_STYLE), exstyle = GetWindowLongA(root, GWL_EXSTYLE);
-        if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
-            LONG maxw = wa.right - wa.left, maxh = wa.bottom - wa.top;
-            AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)exstyle);
-            if (r.right - r.left > maxw || r.bottom - r.top > maxh) {
-                /* Too big: the largest client of the same shape that fits. */
-                LONG cw = (LONG)scd.BufferDesc.Width, ch = (LONG)scd.BufferDesc.Height;
-                LONG fw = maxw - ((r.right - r.left) - cw), fh = maxh - ((r.bottom - r.top) - ch);
-                if (fw * ch > fh * cw) fw = fh * cw / ch; else fh = fw * ch / cw;
-                r.left = 0; r.top = 0; r.right = fw; r.bottom = fh;
+        int ordinary = (style & WS_CAPTION) == WS_CAPTION && !IsZoomed(root) && !IsIconic(root);
+        if (!ordinary) {
+            fprintf(stderr, "D3D8: window left at its size (full screen or maximised)\n");
+        } else {
+            if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+                LONG maxw = wa.right - wa.left, maxh = wa.bottom - wa.top;
                 AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)exstyle);
+                if (r.right - r.left > maxw || r.bottom - r.top > maxh) {
+                    /* Too big: the largest client of the same shape that fits. */
+                    LONG cw = (LONG)scd.BufferDesc.Width, ch = (LONG)scd.BufferDesc.Height;
+                    LONG fw = maxw - ((r.right - r.left) - cw), fh = maxh - ((r.bottom - r.top) - ch);
+                    if (fw * ch > fh * cw) fw = fh * cw / ch; else fh = fw * ch / cw;
+                    r.left = 0; r.top = 0; r.right = fw; r.bottom = fh;
+                    AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)exstyle);
+                }
             }
+            SetWindowPos(root, NULL, 0, 0, r.right - r.left, r.bottom - r.top,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        SetWindowPos(root, NULL, 0, 0, r.right - r.left, r.bottom - r.top,
-                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     return S_OK;
