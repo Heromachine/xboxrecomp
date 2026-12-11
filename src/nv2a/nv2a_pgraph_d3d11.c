@@ -2819,19 +2819,22 @@ static const char k_gamma_hlsl[] =
     "Texture2D<float4> frame : register(t0);\n"
     "Texture2D<float4> ramp  : register(t1);\n"
     "SamplerState frameLinear : register(s0);\n"
-    "cbuffer Blit : register(b0) { float4 blit; };\n"   /* x: source width / shown width; y: left edge */
+    /* map: source texels per screen pixel (x, y), the shown area's left edge,
+     * 1 to copy texels exactly; org: the source rectangle's top-left texel. */
+    "cbuffer Blit : register(b0) { float4 map; float4 org; };\n"
     "float4 vs_main(uint id : SV_VertexID) : SV_POSITION {\n"
     "    float2 t = float2((id & 1) ? 1.0 : 0.0, (id & 2) ? 1.0 : 0.0);\n"
     "    return float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);\n"
     "}\n"
     "float4 ps_main(float4 pos : SV_POSITION) : SV_TARGET {\n"
     "    float4 c;\n"
-    "    if (blit.x == 1.0) {\n"
-    "        c = frame.Load(int3(pos.x - blit.y, pos.y, 0));\n"
+    "    float2 src = (pos.xy - float2(map.z, 0.0)) * map.xy + org.xy;\n"
+    "    if (map.w > 0.5) {\n"
+    "        c = frame.Load(int3(src, 0));\n"
     "    } else {\n"
     "        uint fw, fh;\n"
     "        frame.GetDimensions(fw, fh);\n"
-    "        c = frame.SampleLevel(frameLinear, float2(pos.x * blit.x / fw, pos.y / fh), 0);\n"
+    "        c = frame.SampleLevel(frameLinear, src / float2(fw, fh), 0);\n"
     "    }\n"
     "    uint3 i = (uint3)(saturate(c.rgb) * 255.0 + 0.5);\n"
     "    return float4(ramp.Load(int3(i.r, 0, 0)).r, ramp.Load(int3(i.g, 0, 0)).g,\n"
@@ -2898,7 +2901,7 @@ static int gamma_init(void)
         D3D11_BUFFER_DESC cbd;
         D3D11_SAMPLER_DESC sd;
         memset(&cbd, 0, sizeof(cbd));
-        cbd.ByteWidth = 16;
+        cbd.ByteWidth = 32;
         cbd.Usage = D3D11_USAGE_DEFAULT;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         memset(&sd, 0, sizeof(sd));
@@ -2914,12 +2917,22 @@ static int gamma_init(void)
     return g_gamma_vs && g_gamma_ps;
 }
 
+/* How a frame reaches the screen: the source rectangle (texels) and the
+ * screen area it fills (pixels, from the top). */
+typedef struct {
+    float src_x, src_y, src_w, src_h;
+    UINT x, w, h;
+} PresentMap;
+
 /* Draw the frame surface through the ramp into the back buffer. Returns 0
  * when it could not, so the caller falls back to the plain copy. */
 static int present_gamma(Surface *s, ID3D11RenderTargetView *bb_rtv,
-                         const uint8_t *pal, UINT x, UINT w, UINT h, UINT src_w)
+                         const uint8_t *pal, const PresentMap *pm)
 {
-    float blit[4] = { (float)src_w / (float)w, (float)x, 0.0f, 0.0f };
+    float sx = pm->src_w / (float)pm->w, sy = pm->src_h / (float)pm->h;
+    int exact = sx == 1.0f && sy == 1.0f && pm->src_x == (float)(int)pm->src_x && pm->src_y == (float)(int)pm->src_y;
+    float blit[8] = { sx, sy, (float)pm->x, exact ? 1.0f : 0.0f, pm->src_x, pm->src_y, 0.0f, 0.0f };
+    UINT x = pm->x, w = pm->w, h = pm->h;
     ID3D11Device *dev = d3d8_GetD3D11Device();
     ID3D11DeviceContext *ctx = d3d8_GetD3D11Context();
     static ID3D11Texture2D *srv_tex;          /* surface the view below is of */
@@ -3112,7 +3125,11 @@ static void present_surface(void)
             for (i = 0; i < 256*3; i++)
                 lut[i] = (uint8_t)(i / 3);
         }
-        if (d3d8_mods_widescreen()) {
+        int wide = d3d8_mods_widescreen(), top, bottom, scale = (int)surface_scale(s);
+        int fill = d3d8_mods_scene_rows(&top, &bottom) && d3d8_mods_scene_view() &&
+                   (UINT)bottom <= s->d.height;
+        PresentMap pm;
+        if (wide) {
             /* The buffer is wider than the frame: stretch a frame with the wide
              * camera over it, centre anything else between black bars. */
             D3D11_TEXTURE2D_DESC bd;
@@ -3125,13 +3142,41 @@ static void present_surface(void)
             } else {
                 shown_w = bd.Width;
             }
-            present_gamma(s, bb_rtv, lut, shown_x, shown_w, box.bottom, box.right);
-        } else if (!pal || gamma_is_neutral(lut) ||
-            !present_gamma(s, bb_rtv, lut, 0, box.right, box.bottom, box.right))
+        }
+        pm.src_x = 0.0f;
+        pm.src_y = 0.0f;
+        pm.src_w = (float)box.right;
+        pm.src_h = (float)box.bottom;
+        pm.x = shown_x;
+        pm.w = shown_w;
+        pm.h = box.bottom;
+        if (fill) {
+            /* A scene drawn into a band of rows (Breakdown: 448 of 480) fills
+             * the screen: the band's height scaled to the screen's, the width
+             * by the same factor, so a little is trimmed at both sides and
+             * nothing is stretched. Wide or not, it is the same zoom. */
+            float k = (float)(bottom - top) / (float)s->d.height;
+            pm.src_y = (float)(top * scale);
+            pm.src_h = (float)box.bottom * k;
+            pm.src_w = (float)box.right * k;
+            pm.src_x = ((float)box.right - pm.src_w) * 0.5f;
+        }
+        if (fill || wide) {
+            if (!present_gamma(s, bb_rtv, lut, &pm) && !wide)
+                ID3D11DeviceContext_CopySubresourceRegion(ctx, bb, 0, 0, 0, 0,
+                                                          (ID3D11Resource *)s->tex, 0, &box);
+        } else if (!pal || gamma_is_neutral(lut) || !present_gamma(s, bb_rtv, lut, &pm))
             ID3D11DeviceContext_CopySubresourceRegion(ctx, bb, 0, 0, 0, 0,
                                                       (ID3D11Resource *)s->tex, 0, &box);
+        {
+            /* The Mods row and page line up with the title's menu, so they go
+             * where the whole guest frame lands: past the screen's edges when
+             * the band fills it. */
+            float px = (float)pm.w / pm.src_w, py = (float)pm.h / pm.src_h;
+            d3d8_mods_draw(bb_rtv, (int)lroundf((float)pm.x - pm.src_x * px), (int)lroundf(-pm.src_y * py),
+                           (unsigned)lroundf((float)box.right * px), (unsigned)lroundf((float)box.bottom * py));
+        }
     }
-    d3d8_mods_draw(bb_rtv, shown_x, shown_w, box.bottom);
     g_bound_color = g_bound_zeta = -2;   /* may have changed the targets, as present_gamma does */
     ID3D11Resource_Release(bb);
 }

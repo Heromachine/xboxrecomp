@@ -71,6 +71,18 @@ int d3d8_mods_widescreen(void);
 void d3d8_mods_note_gameplay_camera(void);
 void d3d8_mods_note_camera_built(void);
 int d3d8_mods_wide_view(void);
+/* Whether this frame shows the title's 3D scene, by the same camera notes,
+ * Widescreen or not. d3d8_mods_wide_view() is this with Widescreen on. */
+int d3d8_mods_scene_view(void);
+/* The guest rows a title draws its 3D scene into, when that is less than the
+ * whole frame. Breakdown draws 448 rows, 16 to 464, in its 480-row frame: on a
+ * TV the overscan hid the black rows above and below; a monitor shows them as
+ * bars. With a band set, the presenter fills the screen with it on scene
+ * frames, scaling evenly (so a little is trimmed at the sides) and placing the
+ * Mods overlay to match. A title that never calls this keeps its whole frame;
+ * XBOXRECOMP_KEEP_BARS=1 keeps it for comparison. */
+void d3d8_mods_set_scene_rows(int top, int bottom);
+int  d3d8_mods_scene_rows(int *top, int *bottom);   /* 0: none set */
 
 /* Menu state, from the title's guest thread. list_seen marks the title's
  * options list as on screen this tick; the row and page vanish by themselves
@@ -103,7 +115,10 @@ D3D8ModsSound d3d8_mods_input(unsigned buttons);
 /* Draw over the finished frame, from the presenting thread. Forward declared
  * so this header does not need d3d11.h. */
 struct ID3D11RenderTargetView;
-void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned width, unsigned height);
+/* The guest's 640x480 is drawn into the rectangle at x, y, width, height: the
+ * frame's place on screen, which reaches past the screen's edges when the
+ * presenter fills it with a scene band (y is then negative). */
+void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, int x, int y, unsigned width, unsigned height);
 
 #ifdef __cplusplus
 }

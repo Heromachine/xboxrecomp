@@ -250,13 +250,35 @@ void d3d8_mods_note_camera_built(void)
     g_camera_built_ms = (LONGLONG)GetTickCount64();
 }
 
-int d3d8_mods_wide_view(void)
+int d3d8_mods_scene_view(void)
 {
-    if (!d3d8_mods_widescreen())
-        return 0;
     if ((LONGLONG)GetTickCount64() - g_camera_built_ms > MODS_CAMERA_GRACE_MS)
         g_in_gameplay = 0;
     return g_in_gameplay;
+}
+
+int d3d8_mods_wide_view(void)
+{
+    return d3d8_mods_widescreen() && d3d8_mods_scene_view();
+}
+
+static volatile int g_scene_top, g_scene_bottom;   /* both 0: no band */
+
+void d3d8_mods_set_scene_rows(int top, int bottom)
+{
+    static int keep = -1;
+    if (keep < 0) keep = env_int("XBOXRECOMP_KEEP_BARS", 0) == 1;
+    if (keep || top < 0 || bottom <= top) top = bottom = 0;
+    g_scene_top = top;
+    g_scene_bottom = bottom;
+    fprintf(stderr, "[MODS] scene rows %d-%d%s\n", top, bottom, keep ? " (XBOXRECOMP_KEEP_BARS: off)" : "");
+}
+
+int d3d8_mods_scene_rows(int *top, int *bottom)
+{
+    *top = g_scene_top;
+    *bottom = g_scene_bottom;
+    return g_scene_bottom > g_scene_top;
 }
 
 /* ── Menu state ───────────────────────────────────────────────────── */
@@ -1194,7 +1216,7 @@ static void build_row(void)
     }
 }
 
-void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned width, unsigned height)
+void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, int x, int y, unsigned width, unsigned height)
 {
     ID3D11DeviceContext *ctx = d3d8_GetD3D11Context();
     D3D11_MAPPED_SUBRESOURCE map;
@@ -1237,7 +1259,7 @@ void d3d8_mods_draw(struct ID3D11RenderTargetView *rtv, unsigned x, unsigned wid
     ID3D11DeviceContext_IAGetPrimitiveTopology(ctx, &old_topology);
 
     vp.TopLeftX = (float)x;
-    vp.TopLeftY = 0.0f;
+    vp.TopLeftY = (float)y;
     vp.Width = (float)width;
     vp.Height = (float)height;
     vp.MinDepth = 0.0f;
