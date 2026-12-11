@@ -727,6 +727,118 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
  * Routes method calls into PGRAPH register writes.
  * ============================================================ */
 
+/* ============================================================
+ * Flip pacing: FLIP_STALL waits for the simulated vblank
+ *
+ * On hardware the pusher stops at FLIP_STALL until the flip has happened,
+ * and the flip happens in the vblank handler (xemu pfifo.c
+ * pfifo_stall_for_flip: the stall ends when the driver's vblank DPC moves
+ * NV_PGRAPH_SURFACE's read index). So a title can never flip faster than the
+ * CRTC's 60 Hz, and D3D's limit on frames in flight holds the game thread to
+ * the same rate. Here FLIP_STALL presented and went straight on, so the only
+ * brake was the host's Present(1): the host monitor's refresh rate, or nothing
+ * at all when a driver forces vsync off.
+ *
+ * That matters for a title that advances its game clock once per frame.
+ * Burnout does (HeroLab Burnout task 48b331ac: the race timer is a frame
+ * count at 60 fps), so on a 120/144 Hz monitor it ran at 2-2.4x speed
+ * (Burnout-Recompilation issue #2, "fast-forward"). Breakdown paces its main
+ * loop on its own vblank counter, which is why it never showed this.
+ *
+ * Each flip takes the next vblank pulse after the previous flip's: a flip
+ * that comes early waits for that pulse, a late one goes at once and never
+ * builds up credit for a burst. So the rate is at most one flip per pulse,
+ * and a frame that misses a pulse costs only the time it overran, as with
+ * Present(1) on a 60 Hz monitor. Pulses come from whoever calls
+ * nv2a_raise_vblank (the title's simulated CRTC); with none, nothing waits.
+ *
+ * Per title: compile definition XBOXRECOMP_FLIP_PACE=1, set before
+ * add_subdirectory(xboxrecomp) like XBOXRECOMP_GUEST_KEVENTS. The environment
+ * variable of the same name (0 or 1) overrides it at run time.
+ * ============================================================ */
+
+#ifndef XBOXRECOMP_FLIP_PACE
+#define XBOXRECOMP_FLIP_PACE 0
+#endif
+
+static volatile LONG g_vblank_pulses;   /* nv2a_raise_vblank calls so far */
+static HANDLE g_vblank_event;           /* auto-reset, set on every pulse */
+
+static bool flip_pace_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("XBOXRECOMP_FLIP_PACE");
+        on = (e && *e) ? e[0] != '0' : XBOXRECOMP_FLIP_PACE != 0;
+        fprintf(stderr, "  [PGRAPH] flip pacing %s\n", on ?
+                "on: at most one flip per simulated vblank" :
+                "off: flips follow the host's Present");
+        fflush(stderr);
+    }
+    return on != 0;
+}
+
+static void vblank_pulse(void)
+{
+    InterlockedIncrement(&g_vblank_pulses);
+    if (g_vblank_event)
+        SetEvent(g_vblank_event);
+}
+
+/* Called at FLIP_STALL, before the frame is presented. Only the thread that
+ * runs PGRAPH methods calls it (the async worker, or the game thread in sync
+ * mode), so the statics need no lock. */
+static void pgraph_pace_flip(void)
+{
+    static LONG last_slot;
+    static bool have_slot;
+    static LONG waits;
+    static unsigned flips;
+    static ULONGLONG report_start;
+    LONG pulses, slot;
+    ULONGLONG now;
+
+    pulses = g_vblank_pulses;
+    if (pulses == 0)
+        return;                 /* no simulated CRTC: nothing to pace on */
+
+    if (flip_pace_enabled()) {
+        if (!g_vblank_event) {
+            HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (InterlockedCompareExchangePointer((PVOID *)&g_vblank_event, e, NULL))
+                CloseHandle(e);
+        }
+        slot = have_slot ? last_slot + 1 : pulses;
+        if ((LONG)(slot - pulses) < 0)
+            slot = pulses;      /* late: go now, no catch-up burst */
+        if ((LONG)(slot - pulses) > 0) {
+            waits++;
+            while ((LONG)(g_vblank_pulses - slot) < 0) {
+                /* 100 ms: six pulses. Longer means the CRTC stopped; go on. */
+                if (WaitForSingleObject(g_vblank_event, 100) == WAIT_TIMEOUT)
+                    break;
+            }
+        }
+        last_slot = slot;
+        have_slot = true;
+    }
+
+    /* The rate line is printed either way, so a log shows how fast frames
+     * really went, paced or not. */
+    flips++;
+    now = GetTickCount64();
+    if (!report_start)
+        report_start = now;
+    if (now - report_start >= 10000) {
+        fprintf(stderr, "[FLIPPACE] %.1f flips/s, %ld of %u waited for a vblank\n",
+                flips * 1000.0 / (double)(now - report_start), (long)waits, flips);
+        fflush(stderr);
+        flips = 0;
+        waits = 0;
+        report_start = now;
+    }
+}
+
 static uint32_t g_pgraph_method_count = 0;
 static uint32_t g_pgraph_draw_count = 0;
 static uint32_t g_pgraph_clear_count = 0;
@@ -894,6 +1006,7 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
                     (unsigned)d->pcrtc.start);
             fflush(stderr);
         }
+        pgraph_pace_flip();
         d3d8_PresentFrame();
         return;
     }
@@ -2012,6 +2125,8 @@ void nv2a_raise_vblank(void)
 {
     NV2AState *d = g_nv2a;
     if (!d) return;
+
+    vblank_pulse();
 
     /* Only the PCRTC-level bit is ours to set. nv2a_update_irq derives
      * PMC_INTR_0's PCRTC bit from (pcrtc.pending & pcrtc.enabled), so setting
