@@ -83,6 +83,15 @@ int d3d8_mods_scene_view(void);
  * XBOXRECOMP_KEEP_BARS=1 keeps it for comparison. */
 void d3d8_mods_set_scene_rows(int top, int bottom);
 int  d3d8_mods_scene_rows(int *top, int *bottom);   /* 0: none set */
+/* Video the same way: the translator notes a frame that draws a YUV texture
+ * (a movie: XMV frames reach the GPU as YUY2/UYVY), and a title may say which
+ * guest rectangle its video occupies (x0, y0 inclusive; x1, y1 exclusive).
+ * Breakdown's movies: x 1-640, y 17-464. The presenter fills the screen with
+ * it on video frames, evenly scaled, like a scene band. */
+void d3d8_mods_note_video_frame(void);
+int  d3d8_mods_video_view(void);
+void d3d8_mods_set_video_rect(int x0, int y0, int x1, int y1);
+int  d3d8_mods_video_rect(int *x0, int *y0, int *x1, int *y1);   /* 0: none set */
 
 /* Menu state, from the title's guest thread. list_seen marks the title's
  * options list as on screen this tick; the row and page vanish by themselves

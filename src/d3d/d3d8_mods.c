@@ -281,6 +281,42 @@ int d3d8_mods_scene_rows(int *top, int *bottom)
     return g_scene_bottom > g_scene_top;
 }
 
+/* A movie draws its texture every displayed frame (30 a second or more), so
+ * a short grace covers the gaps and ends soon after the movie does. */
+#define MODS_VIDEO_GRACE_MS 200
+static volatile LONGLONG g_video_ms;
+static volatile int g_video_x0, g_video_y0, g_video_x1, g_video_y1;   /* all 0: none */
+
+void d3d8_mods_note_video_frame(void)
+{
+    g_video_ms = (LONGLONG)GetTickCount64();
+}
+
+int d3d8_mods_video_view(void)
+{
+    return g_video_ms && (LONGLONG)GetTickCount64() - g_video_ms <= MODS_VIDEO_GRACE_MS;
+}
+
+void d3d8_mods_set_video_rect(int x0, int y0, int x1, int y1)
+{
+    if (env_int("XBOXRECOMP_KEEP_BARS", 0) == 1 || x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0)
+        x0 = y0 = x1 = y1 = 0;
+    g_video_x0 = x0;
+    g_video_y0 = y0;
+    g_video_x1 = x1;
+    g_video_y1 = y1;
+    fprintf(stderr, "[MODS] video rect x %d-%d y %d-%d\n", x0, x1, y0, y1);
+}
+
+int d3d8_mods_video_rect(int *x0, int *y0, int *x1, int *y1)
+{
+    *x0 = g_video_x0;
+    *y0 = g_video_y0;
+    *x1 = g_video_x1;
+    *y1 = g_video_y1;
+    return g_video_x1 > g_video_x0 && g_video_y1 > g_video_y0;
+}
+
 /* ── Menu state ───────────────────────────────────────────────────── */
 
 /* Wall time, not frames: the flip runs several times per displayed frame, and

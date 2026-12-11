@@ -2050,6 +2050,8 @@ static TexCacheEntry *resolve_texture_stage(int stage)
         return entry;
     if (tex_describe(stage, &ts) != 0)
         return NULL;
+    if (ts.kind == TEXK_YUV)
+        d3d8_mods_note_video_frame();   /* a movie is on screen: see present_surface */
 
     key = tex_cache_key(stage);
     /* Key -> slot hint, checked before the scan. The cache is searched for
@@ -3125,10 +3127,21 @@ static void present_surface(void)
             for (i = 0; i < 256*3; i++)
                 lut[i] = (uint8_t)(i / 3);
         }
-        int wide = d3d8_mods_widescreen(), top, bottom, scale = (int)surface_scale(s);
-        int fill = d3d8_mods_scene_rows(&top, &bottom) && d3d8_mods_scene_view() &&
-                   (UINT)bottom <= s->d.height;
+        int wide = d3d8_mods_widescreen(), scale = (int)surface_scale(s);
+        int fx0 = 0, fy0 = 0, fx1 = (int)s->d.width, fy1 = 0, fill;
         PresentMap pm;
+        /* What fills the screen: the title's video rectangle on a movie frame
+         * (checked first: a movie can start while the scene's grace runs), its
+         * scene band on a camera frame, else the whole frame. */
+        if (d3d8_mods_video_view() && d3d8_mods_video_rect(&fx0, &fy0, &fx1, &fy1))
+            fill = 1;
+        else {
+            fx0 = 0;
+            fx1 = (int)s->d.width;
+            fill = d3d8_mods_scene_rows(&fy0, &fy1) && d3d8_mods_scene_view();
+        }
+        if (fill && ((UINT)fy1 > s->d.height || (UINT)fx1 > s->d.width))
+            fill = 0;
         if (wide) {
             /* The buffer is wider than the frame: stretch a frame with the wide
              * camera over it, centre anything else between black bars. */
@@ -3151,15 +3164,16 @@ static void present_surface(void)
         pm.w = shown_w;
         pm.h = box.bottom;
         if (fill) {
-            /* A scene drawn into a band of rows (Breakdown: 448 of 480) fills
-             * the screen: the band's height scaled to the screen's, the width
-             * by the same factor, so a little is trimmed at both sides and
-             * nothing is stretched. Wide or not, it is the same zoom. */
-            float k = (float)(bottom - top) / (float)s->d.height;
-            pm.src_y = (float)(top * scale);
+            /* A scene drawn into a band of rows (Breakdown: 448 of 480), or a
+             * movie in its rectangle, fills the screen: the drawn height scaled
+             * to the screen's, the width by the same factor about the drawn
+             * area's middle, so a little is trimmed at both sides and nothing
+             * is stretched. Wide or not, it is the same zoom. */
+            float k = (float)(fy1 - fy0) / (float)s->d.height;
+            pm.src_y = (float)(fy0 * scale);
             pm.src_h = (float)box.bottom * k;
             pm.src_w = (float)box.right * k;
-            pm.src_x = ((float)box.right - pm.src_w) * 0.5f;
+            pm.src_x = (float)((fx0 + fx1) * scale) * 0.5f - pm.src_w * 0.5f;
         }
         if (fill || wide) {
             if (!present_gamma(s, bb_rtv, lut, &pm) && !wide)
