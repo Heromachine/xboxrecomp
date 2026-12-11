@@ -76,6 +76,8 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "MOUSE_SENSITIVITY", "MOUSE SENSITIVITY", "HOW FAR THE VIEW TURNS FOR A MOUSE MOVE.", MOD_LINEAR, 1, 20, 1 },
     { "INVERT_MOUSE", "INVERT MOUSE", "PUSHING THE MOUSE FORWARD LOOKS DOWN.", MOD_TOGGLE, 0, 1, 1 },
     { "SHADOW_QUALITY", "SHADOW QUALITY", "SHARPER SHADOWS CAST BY CHARACTERS. LOW IS THE ORIGINAL.", MOD_CHOICE, 0, 2, 1 },
+    /* Saved as 30 or 60, what it means, rather than an index. */
+    { "FRAME_RATE", "FRAME RATE", "60 IS SMOOTHER AND NEEDS A FASTER PC. THE ORIGINAL IS 30.", MOD_LINEAR, 30, 60, 30 },
 };
 
 static const char *const k_layout_names[7] = { "ORIGINAL", "TIDY", "SHOOTER", "BRAWLER 3", "TIDY 2", "SHOOTER 2", "BRAWLER 2" };
@@ -96,7 +98,10 @@ static const D3D8ModId k_display[] = {
 static const D3D8ModId k_effects[] = {
     D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
 };
+/* Seven rows at most per category: the title-menu look's band (t_mid, T_BOTTOM)
+ * holds no more. Frame rate sits here because Display is full. */
 static const D3D8ModId k_gameplay[] = {
+    D3D8_MOD_FRAME_RATE,
     D3D8_MOD_FAST_PICKUPS, D3D8_MOD_BUTTON_LAYOUT, D3D8_MOD_GOD_MODE,
     D3D8_MOD_MOUSE_KEYBOARD, D3D8_MOD_MOUSE_SENSITIVITY, D3D8_MOD_INVERT_MOUSE,
 };
@@ -171,6 +176,8 @@ static BOOL CALLBACK settings_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
     g_values[D3D8_MOD_MOUSE_SENSITIVITY] = 10;
     g_values[D3D8_MOD_INVERT_MOUSE] = 0;
     g_values[D3D8_MOD_SHADOW_QUALITY] = env_int("XBOXRECOMP_SHADOW_QUALITY", 0);
+    /* XBOXRECOMP_FPS60=1, the switch the frame rate was tested with, still sets the default. */
+    g_values[D3D8_MOD_FRAME_RATE] = env_int("XBOXRECOMP_FPS60", 0) == 1 ? 60 : 30;
     for (i = 0; i < D3D8_MOD_COUNT; i++)
         g_defaults[i] = clamp_value((D3D8ModId)i, g_values[i]);
 
@@ -930,6 +937,9 @@ static void value_text(D3D8ModId id, char *out, size_t n)
         break;
     case D3D8_MOD_SHADOW_QUALITY:
         snprintf(out, n, "%s", k_shadow_names[v]);
+        break;
+    case D3D8_MOD_FRAME_RATE:
+        snprintf(out, n, "%d FPS", v);
         break;
     default:
         snprintf(out, n, "%s", v ? "ON" : "OFF");

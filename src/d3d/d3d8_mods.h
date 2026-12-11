@@ -36,6 +36,9 @@ typedef enum {
     D3D8_MOD_INVERT_MOUSE,     /* mouse forward looks down */
     D3D8_MOD_SHADOW_QUALITY,   /* 0 low (the title's own shadow maps), 1 medium, 2 high: shadow maps
                                 * drawn 2x or 4x larger. See SHADOW MAPS in nv2a_pgraph_d3d11.c */
+    D3D8_MOD_FRAME_RATE,       /* 30 or 60: gameplay frames a second; only a title that hooks it
+                                * reacts (Breakdown: breakdown_frame_vblanks). Read it live: a change
+                                * in the menu applies at once */
     D3D8_MOD_COUNT
 } D3D8ModId;
 
