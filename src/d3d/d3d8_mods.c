@@ -76,8 +76,9 @@ static const ModItem k_items[D3D8_MOD_COUNT] = {
     { "MOUSE_SENSITIVITY", "MOUSE SENSITIVITY", "HOW FAR THE VIEW TURNS FOR A MOUSE MOVE.", MOD_LINEAR, 1, 20, 1 },
     { "INVERT_MOUSE", "INVERT MOUSE", "PUSHING THE MOUSE FORWARD LOOKS DOWN.", MOD_TOGGLE, 0, 1, 1 },
     { "SHADOW_QUALITY", "SHADOW QUALITY", "SHARPER SHADOWS CAST BY CHARACTERS. LOW IS THE ORIGINAL.", MOD_CHOICE, 0, 2, 1 },
-    /* Saved as 30 or 60, what it means, rather than an index. */
-    { "FRAME_RATE", "FRAME RATE", "60 IS SMOOTHER AND NEEDS A FASTER PC. THE ORIGINAL IS 30.", MOD_LINEAR, 30, 60, 30 },
+    /* Saved as 30 or 60, what it means, rather than an index. A choice, not a
+     * slider: two values need no track, and "60 FPS" ran into one's end. */
+    { "FRAME_RATE", "FRAME RATE", "60 IS SMOOTHER AND NEEDS A FASTER PC. THE ORIGINAL IS 30.", MOD_CHOICE, 30, 60, 30 },
 };
 
 static const char *const k_layout_names[7] = { "ORIGINAL", "TIDY", "SHOOTER", "BRAWLER 3", "TIDY 2", "SHOOTER 2", "BRAWLER 2" };
@@ -91,17 +92,18 @@ typedef struct {
     int count;
 } ModCategory;
 
+/* Seven rows at most per category: the title-menu look's band (t_mid 183 + 25
+ * a row, T_BOTTOM 358) holds no more. Frame rate went into Display after
+ * Resolution, so Shadow quality moved to Effects (0.3.1 had it in Display). */
 static const D3D8ModId k_display[] = {
-    D3D8_MOD_RESOLUTION, D3D8_MOD_WIDESCREEN, D3D8_MOD_FOV,
-    D3D8_MOD_BRIGHTNESS, D3D8_MOD_MIPMAPS, D3D8_MOD_ANISO, D3D8_MOD_SHADOW_QUALITY,
+    D3D8_MOD_RESOLUTION, D3D8_MOD_FRAME_RATE, D3D8_MOD_WIDESCREEN, D3D8_MOD_FOV,
+    D3D8_MOD_BRIGHTNESS, D3D8_MOD_MIPMAPS, D3D8_MOD_ANISO,
 };
 static const D3D8ModId k_effects[] = {
     D3D8_MOD_BLOOM, D3D8_MOD_FOG_INTENSITY, D3D8_MOD_FOG_DISTANCE, D3D8_MOD_FOG_BRIGHTNESS,
+    D3D8_MOD_SHADOW_QUALITY,
 };
-/* Seven rows at most per category: the title-menu look's band (t_mid, T_BOTTOM)
- * holds no more. Frame rate sits here because Display is full. */
 static const D3D8ModId k_gameplay[] = {
-    D3D8_MOD_FRAME_RATE,
     D3D8_MOD_FAST_PICKUPS, D3D8_MOD_BUTTON_LAYOUT, D3D8_MOD_GOD_MODE,
     D3D8_MOD_MOUSE_KEYBOARD, D3D8_MOD_MOUSE_SENSITIVITY, D3D8_MOD_INVERT_MOUSE,
 };
@@ -109,8 +111,8 @@ static const D3D8ModId k_gameplay[] = {
 #define MOD_CATEGORY_COUNT 3
 #define MOD_ROWS(a) a, (int)(sizeof(a) / sizeof((a)[0]))
 static const ModCategory k_categories[MOD_CATEGORY_COUNT] = {
-    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, VIEW, TEXTURE AND SHADOW QUALITY.", MOD_ROWS(k_display) },
-    { "EFFECTS", "MODS - EFFECTS", "BLOOM AND FOG.", MOD_ROWS(k_effects) },
+    { "DISPLAY", "MODS - DISPLAY", "PICTURE SIZE, FRAME RATE, VIEW AND TEXTURES.", MOD_ROWS(k_display) },
+    { "EFFECTS", "MODS - EFFECTS", "BLOOM, FOG AND SHADOWS.", MOD_ROWS(k_effects) },
     { "GAMEPLAY", "MODS - GAMEPLAY", "CHANGES TO HOW THE GAME PLAYS.", MOD_ROWS(k_gameplay) },
 };
 
@@ -309,8 +311,10 @@ static int step_value(D3D8ModId id, int direction)
         v = !old;
     else if (it->kind == MOD_DOUBLING)
         v = direction > 0 ? old * 2 : old / 2;
-    else if (it->kind == MOD_CHOICE)    /* wraps, so A alone reaches every choice */
-        v = old + direction > it->max ? it->min : old + direction < it->min ? it->max : old + direction;
+    else if (it->kind == MOD_CHOICE) {  /* wraps, so A alone reaches every choice */
+        int next = old + direction * it->step;
+        v = next > it->max ? it->min : next < it->min ? it->max : next;
+    }
     else
         v = old + direction * it->step;
     v = clamp_value(id, v);
