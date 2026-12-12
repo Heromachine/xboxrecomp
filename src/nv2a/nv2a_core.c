@@ -664,15 +664,75 @@ void pvideo_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
 static void pgraph_wake_pusher(NV2AState *d);
 
+/* NO_OPERATION notify bookkeeping (see pgraph_nop_stalled).
+ *
+ * g_nop_acks counts notifies the title's interrupt handler acknowledged, and
+ * g_nop_fifo_resumes the FIFO-access waits it ended. Once either is non-zero
+ * the handler is known to work, and the matching stall is never released on a
+ * timeout again: a released notify is a lost one (the handler finds nothing
+ * pending, so the KEVENT D3D waits on is never set) and the game hangs for
+ * good. Burnout 0.1.1 test, HeroGame 2026-12-11: one ack took over 250 ms,
+ * the release dropped it, and the picture froze with GET short of PUT.
+ *
+ * The rest are diagnostics: stalls begun and the longest raise-to-ack time per
+ * report window, and how often the handler read NV_PGRAPH_INTR, which says
+ * whether it looked at all during a long stall. */
+static volatile LONG g_nop_acks;
+static volatile LONG g_nop_fifo_resumes;
+static volatile LONG g_nop_stalls_window;
+static volatile LONG g_nop_ack_max_ms_window;
+static volatile LONG g_pgraph_intr_reads;
+static volatile LONG g_nop_intr_reads_at_start;
+static volatile LONG64 g_nop_report_next_ms;
+
+/* A NOP stall (or the FIFO wait after its ack) begins: reset the reporter. */
+static void nop_stall_begin(NV2AState *d)
+{
+    d->pgraph.nop_since = GetTickCount64();
+    InterlockedExchange(&g_nop_intr_reads_at_start,
+                        InterlockedCompareExchange(&g_pgraph_intr_reads, 0, 0));
+    InterlockedExchange64(&g_nop_report_next_ms, 250);
+}
+
+/* A stall the handler should have ended is still on after `held` ms: say so at
+ * 250 ms and every 5 s after, with what the handler can see. */
+static void nop_stall_report(NV2AState *d, const char *what, uint64_t held)
+{
+    static volatile LONG lines;
+    LONG64 next = InterlockedCompareExchange64(&g_nop_report_next_ms, 0, 0);
+    if ((LONG64)held < next ||
+        InterlockedCompareExchange64(&g_nop_report_next_ms,
+                                     (LONG64)held + 5000, next) != next)
+        return;
+    if (InterlockedIncrement(&lines) > 40)
+        return;
+    fprintf(stderr, "[PGRAPH] %s for %llu ms. The handler has answered before "
+            "(%ld acks, %ld FIFO resumes), so the pusher waits as on hardware. "
+            "PMC_INTR_0 %08X en %08X, PGRAPH_INTR %08X en %08X, FIFO access %s, "
+            "NV_PGRAPH_INTR read %ld times since the stall began, trapped data "
+            "%08X\n", what, (unsigned long long)held,
+            (long)InterlockedCompareExchange(&g_nop_acks, 0, 0),
+            (long)InterlockedCompareExchange(&g_nop_fifo_resumes, 0, 0),
+            d->pmc.pending_interrupts, d->pmc.enabled_interrupts,
+            __atomic_load_n(&d->pgraph.pending_interrupts, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&d->pgraph.enabled_interrupts, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&d->pgraph.fifo_access_off, __ATOMIC_ACQUIRE) ? "off" : "on",
+            (long)(InterlockedCompareExchange(&g_pgraph_intr_reads, 0, 0) -
+                   InterlockedCompareExchange(&g_nop_intr_reads_at_start, 0, 0)),
+            d->pgraph.regs[NV_PGRAPH_TRAPPED_DATA_LOW]);
+    fflush(stderr);
+}
+
 uint64_t pgraph_read(void *opaque, hwaddr addr, unsigned int size)
 {
     NV2AState *d = (NV2AState *)opaque;
     uint64_t r;
     /* The interrupt registers are state (nv2a_update_irq reads the same
      * fields), not a plain register file. */
-    if (addr == NV_PGRAPH_INTR)
+    if (addr == NV_PGRAPH_INTR) {
+        InterlockedIncrement(&g_pgraph_intr_reads);
         r = __atomic_load_n(&d->pgraph.pending_interrupts, __ATOMIC_ACQUIRE);
-    else if (addr == NV_PGRAPH_INTR_EN)
+    } else if (addr == NV_PGRAPH_INTR_EN)
         r = __atomic_load_n(&d->pgraph.enabled_interrupts, __ATOMIC_ACQUIRE);
     else
         r = (addr == NV_PGRAPH_PATT_COLOR0 ||
@@ -691,8 +751,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     if (addr == NV_PGRAPH_FIFO) {
         uint32_t off = !(val & 1);
         __atomic_store_n(&d->pgraph.fifo_access_off, off, __ATOMIC_RELEASE);
-        if (!off && __atomic_exchange_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_ACQ_REL))
+        if (!off && __atomic_exchange_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_ACQ_REL)) {
+            InterlockedIncrement(&g_nop_fifo_resumes);
             pgraph_wake_pusher(d);
+        }
     }
     if (addr == NV_PGRAPH_INTR) {
         /* Write-1-to-clear. Clearing the error bit is the driver's
@@ -702,11 +764,19 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
                            __ATOMIC_ACQ_REL);
         if (!(d->pgraph.pending_interrupts & NV_PGRAPH_INTR_ERROR) &&
             __atomic_load_n(&d->pgraph.waiting_for_nop, __ATOMIC_ACQUIRE)) {
+            LONG ack_ms = (LONG)(GetTickCount64() - d->pgraph.nop_since);
             if (__atomic_load_n(&d->pgraph.fifo_access_off, __ATOMIC_ACQUIRE)) {
-                d->pgraph.nop_since = GetTickCount64();
+                nop_stall_begin(d);
                 __atomic_store_n(&d->pgraph.waiting_for_fifo, 1, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_RELEASE);
+            /* Count it only if no timeout release got there first. */
+            if (__atomic_exchange_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_ACQ_REL)) {
+                LONG old = InterlockedCompareExchange(&g_nop_ack_max_ms_window, 0, 0);
+                InterlockedIncrement(&g_nop_acks);
+                while (ack_ms > old &&
+                       InterlockedCompareExchange(&g_nop_ack_max_ms_window, ack_ms, old) != old)
+                    old = InterlockedCompareExchange(&g_nop_ack_max_ms_window, 0, 0);
+            }
         }
         nv2a_update_irq(d);
         pgraph_wake_pusher(d);
@@ -957,9 +1027,11 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
      *
      * Only taken when the interrupt can actually be delivered: a title that
      * has not enabled the PGRAPH error interrupt and PMC interrupts would
-     * stall the pusher with nobody to release it. pfifo_pull also releases a
-     * stall that outlives NOP_STALL_TIMEOUT_MS, so a handler that never runs
-     * cannot hang the GPU.
+     * stall the pusher with nobody to release it. Until the title's handler
+     * has acknowledged one notify, pgraph_nop_stalled also releases a stall
+     * that outlives NOP_STALL_TIMEOUT_MS, so a handler that never runs cannot
+     * hang the GPU. After that it waits as hardware does: releasing would
+     * lose the notify and hang the title instead.
      *
      * It is half of one mechanism with the guest KEVENT waits, so it follows
      * the same per-title switch (xbox_guest_sync.h). */
@@ -969,7 +1041,8 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
             (0u << 20) | ((subchannel & 7u) << 16) | (method & 0x1FFFu);
         d->pgraph.regs[NV_PGRAPH_TRAPPED_DATA_LOW] = param;
         d->pgraph.regs[NV_PGRAPH_NSOURCE] = NV_PGRAPH_NSOURCE_NOTIFICATION;
-        d->pgraph.nop_since = GetTickCount64();
+        nop_stall_begin(d);
+        InterlockedIncrement(&g_nop_stalls_window);
         __atomic_store_n(&d->pgraph.waiting_for_nop, 1, __ATOMIC_RELEASE);
         __atomic_fetch_or(&d->pgraph.pending_interrupts,
                           NV_PGRAPH_INTR_ERROR, __ATOMIC_ACQ_REL);
@@ -1470,34 +1543,62 @@ static bool pfifo_deep_trace_enabled(void)
 /* A pusher stopped on a NO_OPERATION software method waits for the driver's
  * interrupt handler. If that handler never runs (not connected, masked), the
  * stall would be permanent, so give up after this long and carry on as the
- * earlier plain-no-op behaviour did. */
+ * earlier plain-no-op behaviour did.
+ *
+ * Only while the handler has never answered. Once it has acknowledged a
+ * notify (or ended a FIFO wait), a late answer is just late: the host can
+ * stall a thread for longer than this (HeroGame, 2026-12-11), and releasing
+ * then clears the notify the handler has yet to see, so the KEVENT the title
+ * waits on is never set and it hangs for good. Wait as hardware does, and
+ * report a long stall (nop_stall_report) instead.
+ *
+ * Called by the worker and by the vblank tick (nv2a_raise_vblank), so a
+ * release wakes the worker: it sleeps on work_event while stalled, and nothing
+ * else would set it. */
 #define NOP_STALL_TIMEOUT_MS 250
 
 static bool pgraph_nop_stalled(NV2AState *d)
 {
     if (__atomic_load_n(&d->pgraph.waiting_for_fifo, __ATOMIC_ACQUIRE)) {
-        if (GetTickCount64() - d->pgraph.nop_since <= NOP_STALL_TIMEOUT_MS)
+        uint64_t held = GetTickCount64() - d->pgraph.nop_since;
+        if (held <= NOP_STALL_TIMEOUT_MS)
             return true;
-        __atomic_store_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_RELEASE);
-        fprintf(stderr, "[PGRAPH] FIFO access not re-enabled within %d ms after a "
-                "NOP notify: releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
+        if (InterlockedCompareExchange(&g_nop_fifo_resumes, 0, 0) > 0) {
+            nop_stall_report(d, "FIFO access not re-enabled after a NOP notify", held);
+            return true;
+        }
+        if (__atomic_exchange_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_ACQ_REL)) {
+            fprintf(stderr, "[PGRAPH] FIFO access not re-enabled within %d ms after a "
+                    "NOP notify: releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
+            fflush(stderr);
+            pgraph_wake_pusher(d);
+        }
     }
     if (!__atomic_load_n(&d->pgraph.waiting_for_nop, __ATOMIC_ACQUIRE))
         return false;
-    if (GetTickCount64() - d->pgraph.nop_since > NOP_STALL_TIMEOUT_MS) {
+    {
+        uint64_t held = GetTickCount64() - d->pgraph.nop_since;
+        if (held <= NOP_STALL_TIMEOUT_MS)
+            return true;
+        if (InterlockedCompareExchange(&g_nop_acks, 0, 0) > 0) {
+            nop_stall_report(d, "NO_OPERATION notify not acknowledged", held);
+            return true;
+        }
+    }
+    if (__atomic_exchange_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_ACQ_REL)) {
         static int logged;
-        __atomic_store_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_RELEASE);
         __atomic_fetch_and(&d->pgraph.pending_interrupts,
                            ~(uint32_t)NV_PGRAPH_INTR_ERROR, __ATOMIC_ACQ_REL);
         nv2a_update_irq(d);
         if (logged++ < 8) {
             fprintf(stderr, "[PGRAPH] NO_OPERATION notify not acknowledged "
-                    "within %d ms: releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
+                    "within %d ms and no handler has answered one yet: "
+                    "releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
             fflush(stderr);
         }
-        return false;
+        pgraph_wake_pusher(d);
     }
-    return true;
+    return false;
 }
 
 /* METHODTRACE prints every method of one frame, so it needs the per-word
@@ -1801,6 +1902,16 @@ static DWORD WINAPI pfifo_async_watchdog(LPVOID opaque)
                 (long)InterlockedCompareExchange(&g_pfifo_async_channel, 0, 0),
                 pfifo_load(&d->user.dma_get[0]),
                 pfifo_load(&d->user.dma_put[0]));
+        {
+            /* How often the title waited on the GPU through a NO_OPERATION
+             * notify (D3D's push-buffer space check), and the slowest answer. */
+            LONG stalls = InterlockedExchange(&g_nop_stalls_window, 0);
+            LONG max_ms = InterlockedExchange(&g_nop_ack_max_ms_window, 0);
+            if (stalls)
+                fprintf(stderr, "[NOPSTALL] %ld notify stalls, slowest ack %ld ms, "
+                        "%ld acks in all (~5 s)\n", (long)stalls, (long)max_ms,
+                        (long)InterlockedCompareExchange(&g_nop_acks, 0, 0));
+        }
         fflush(stderr);
         previous_wait_ms = wait_ms;
         previous_decode_ms = decode_ms;
@@ -2135,7 +2246,8 @@ void nv2a_raise_vblank(void)
     d->pcrtc.pending_interrupts |= NV_PCRTC_INTR_0_VBLANK;
     nv2a_update_irq(d);
     /* The 60 Hz tick also bounds a NO_OPERATION stall whose handler never
-     * ran, even when nothing is polling the puller. */
+     * ran, even when nothing is polling the puller, and reports a long stall
+     * once the handler is known to answer. */
     (void)pgraph_nop_stalled(d);
 }
 

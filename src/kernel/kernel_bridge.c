@@ -1877,6 +1877,46 @@ static int apu_irq_line_gating(void)
     return on;
 }
 
+/* Debug switch XBOXRECOMP_GPU_ISR_DELAY=<every_ms>,<delay_ms>: every
+ * <every_ms> the GPU interrupt thread sleeps <delay_ms> before calling the
+ * ISR, as when the host does not schedule it for that long. It reproduces a
+ * late acknowledgement of a NO_OPERATION notify on demand (the Burnout 0.1.1
+ * test freeze on HeroGame, 2026-12-11, nv2a_core.c pgraph_nop_stalled).
+ * Off unless set. */
+static void gpu_isr_debug_delay(void)
+{
+    static int every_ms = -1, delay_ms;
+    static ULONGLONG next;
+    static LONG delays;
+    ULONGLONG now;
+
+    if (every_ms < 0) {
+        const char *e = getenv("XBOXRECOMP_GPU_ISR_DELAY");
+        every_ms = 0;
+        if (e && sscanf(e, "%d,%d", &every_ms, &delay_ms) == 2 &&
+            every_ms > 0 && delay_ms > 0) {
+            fprintf(stderr, "  [KERNEL] debug: GPU ISR delayed %d ms every %d ms "
+                    "(XBOXRECOMP_GPU_ISR_DELAY)\n", delay_ms, every_ms);
+            fflush(stderr);
+        } else {
+            every_ms = 0;
+        }
+        next = GetTickCount64() + (ULONGLONG)every_ms;
+    }
+    if (!every_ms)
+        return;
+    now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + (ULONGLONG)every_ms;
+    if (++delays <= 20) {
+        fprintf(stderr, "  [KERNEL] debug: GPU ISR delay #%ld (%d ms)\n",
+                (long)delays, delay_ms);
+        fflush(stderr);
+    }
+    Sleep((DWORD)delay_ms);
+}
+
 static DWORD WINAPI interrupt_delivery_thread(LPVOID param)
 {
     int slot;
@@ -1916,9 +1956,10 @@ static DWORD WINAPI interrupt_delivery_thread(LPVOID param)
 
         if (apu_isr)
             WaitForSingleObject(g_apu_irq_event, 1000 / INTERRUPT_DELIVERY_HZ);
-        else if (gpu_isr)
+        else if (gpu_isr) {
             WaitForSingleObject(g_gpu_irq_event, 1000 / INTERRUPT_DELIVERY_HZ);
-        else
+            gpu_isr_debug_delay();
+        } else
             Sleep(1000 / INTERRUPT_DELIVERY_HZ);
 
         fn = recomp_lookup_manual(routine);
